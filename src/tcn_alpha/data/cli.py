@@ -4,6 +4,7 @@
   tcn-data build    --start 2010-01-01 [--end ...]      raw -> monthly candle parquet
   tcn-data bars     --start 2010-01-01 [--end ...]      candles -> M1..W bars, per year
   tcn-data qa       --start 2010-01-01 [--end ...]      QA report -> data/qa/
+  tcn-data spreads  --start 2010-01-01                 spread profile (development years) -> data/spreads/
 Dates are UTC; --end is exclusive and defaults to today (only closed days are fetched).
 """
 
@@ -109,6 +110,18 @@ def cmd_duka(args) -> int:
     return 0
 
 
+def cmd_spreads(args) -> int:
+    """Spread profile per instrument over the DEVELOPMENT years only (splits.SPLIT dev range)."""
+    from tcn_alpha.data import spreads
+
+    for inst in args.instruments.split(","):
+        prof = spreads.build_profile(data_dir(), inst)
+        day = prof.filter(prof["regime"] != "mixed")
+        log(f"{inst} spread profile: {prof.height} (regime, minute) rows; median of medians "
+            f"{day['median'].median()} pips, worst minute p99 {day['p99'].max()} pips")
+    return 0
+
+
 def _sealed_cutoff(d: dt.date) -> dt.date:
     from tcn_alpha.data import splits
 
@@ -210,7 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     common(b)
     b.set_defaults(fn=cmd_build)
 
-    for name, fn, text in (("bars", cmd_bars, "build M1..W bars per year"), ("qa", cmd_qa, "write QA report")):
+    for name, fn, text in (("bars", cmd_bars, "build M1..W bars per year"), ("qa", cmd_qa, "write QA report"),
+                           ("spreads", cmd_spreads, "spread profile by UTC minute and DST regime (dev years)")):
         sp = sub.add_parser(name, help=text)
         common(sp)
         sp.set_defaults(fn=fn)
