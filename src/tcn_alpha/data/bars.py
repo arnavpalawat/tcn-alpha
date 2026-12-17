@@ -7,7 +7,11 @@ Conventions
   Invariant: every source candle ends at or before its bar's ts_close (no bar contains its future).
 - M1..H1: UTC buckets (they align with the 17:00 NY day, which always falls on a UTC hour).
   H4, D, W: New York clock, FX day 17:00 -> 17:00, H4 opens at 17/21/01/05/09/13 NY.
-- Trading date = NY date of (ts + 7h). Saturday/Sunday trading dates (pre-open quotes) roll to Monday.
+- Bars hold IN-SESSION data only (D5: week = Sun 17:00 -> Fri 17:00 NY). OANDA also quotes before the
+  Sunday open and at the Friday 17:00 close; those indicative quotes (median spread ~6 pips vs 0.9 in
+  session, 2010) stay in raw/candles and are counted by QA, but never enter any bar or HTF high/low.
+- Trading date = NY date of (ts + 7h); Saturday/Sunday trading dates roll to Monday (only reachable
+  for in-session data at the exact boundary, kept for safety).
   Week = ISO week of the trading date, closing Friday 17:00 NY.
 - mid_h/mid_l use max/min of (bid_h+ask_h)/2 per S5 candle: an approximation, since bid and ask
   extremes need not coincide. Geometry uses mid; executable tests use bid/ask (spec §1).
@@ -31,8 +35,9 @@ MARGIN = dt.timedelta(days=10)
 
 
 def _ny_to_utc(naive_local: pl.Expr, ambiguous: str = "raise") -> pl.Expr:
-    """Closes (17:00, 05:00, ...) are never ambiguous; an H4 open at 01:00 NY is on fall-back day,
-    where the bar covers both 01:00s, so opens resolve to the earliest instant."""
+    """17:00/05:00/09:00/13:00/21:00 NY are never ambiguous. 01:00 NY is, on fall-back Sunday: the H4
+    bar 21:00->01:00 closes, and the 01:00->05:00 bar opens, at the FIRST 01:00 (EDT), so the later
+    bar spans both 01:00 hours. Callers pass ambiguous="earliest" for those 01:00 boundaries."""
     return naive_local.dt.replace_time_zone(NY, ambiguous=ambiguous, non_existent="raise").dt.convert_time_zone("UTC")
 
 
@@ -49,7 +54,7 @@ def bucket(df: pl.DataFrame, tf: str) -> pl.DataFrame:
         start = shifted.dt.truncate("4h")
         return df.with_columns(
             _ny_to_utc(start - pl.duration(hours=7), "earliest").alias("ts_open"),
-            _ny_to_utc(start - pl.duration(hours=3)).alias("ts_close"),
+            _ny_to_utc(start - pl.duration(hours=3), "earliest").alias("ts_close"),
         )
     tdate = shifted.dt.date()
     wd = tdate.dt.weekday()  # Mon=1 .. Sun=7
@@ -66,8 +71,13 @@ def bucket(df: pl.DataFrame, tf: str) -> pl.DataFrame:
     return df.with_columns(_ny_to_utc(at17(open_day)).alias("ts_open"), _ny_to_utc(at17(close_day)).alias("ts_close"))
 
 
+def off_session_expr(ts: pl.Expr = pl.col("ts")) -> pl.Expr:
+    """True outside the FX week (D5): trading-day weekday of NY time + 7h is Saturday or Sunday."""
+    return (ts.dt.convert_time_zone(NY).dt.replace_time_zone(None) + pl.duration(hours=7)).dt.weekday() >= 6
+
+
 def make_bars(s5: pl.DataFrame, tf: str) -> pl.DataFrame:
-    s5 = s5.sort("ts").with_columns(
+    s5 = s5.filter(~off_session_expr()).sort("ts").with_columns(
         ((pl.col("bid_h") + pl.col("ask_h")) / 2).alias("_mid_h"),
         ((pl.col("bid_l") + pl.col("ask_l")) / 2).alias("_mid_l"),
         (pl.col("ask_o") - pl.col("bid_o")).alias("_spr_o"),

@@ -57,18 +57,23 @@ def test_daily_and_weekly_boundaries():
         u(2010, 1, 8, 21, 30),  # Friday 16:30 NY
         u(2010, 1, 8, 22, 30),  # Friday 17:30 NY -> next Monday
     ])
-    assert closes(df, "D") == [u(2010, 1, 4, 22), u(2010, 1, 5, 22), u(2010, 1, 8, 22), u(2010, 1, 11, 22)]
-    assert bars.make_bars(df, "D")["n_s5"].to_list() == [2, 1, 1, 1]
-    assert closes(df, "W") == [u(2010, 1, 8, 22), u(2010, 1, 15, 22)]
+    # pre-open Sunday and post-close Friday quotes are outside the FX week (D5): in no bar at all
+    assert closes(df, "D") == [u(2010, 1, 4, 22), u(2010, 1, 5, 22), u(2010, 1, 8, 22)]
+    assert bars.make_bars(df, "D")["n_s5"].to_list() == [1, 1, 1]
+    assert closes(df, "W") == [u(2010, 1, 8, 22)]
     assert bars.make_bars(df, "W")["ts_open"].to_list()[0] == u(2010, 1, 3, 22)
+    for tf in bars.TIMEFRAMES:
+        assert bars.make_bars(df, tf)["n_s5"].sum() == 3
 
 
 def test_fall_back_day_h4_spans_both_one_oclocks():
     # 2010-11-07: 01:00-02:00 EDT then 01:00-02:00 EST; 05:00 EST close = 10:00 UTC
+    # (market closed then, so make_bars drops these rows; the bucket boundaries must still be right)
     df = s5([u(2010, 11, 7, 5, 30), u(2010, 11, 7, 6, 30), u(2010, 11, 7, 9, 30)])
-    b = bars.make_bars(df, "H4")
-    assert b["ts_close"].to_list() == [u(2010, 11, 7, 10)]
-    assert b["ts_open"].to_list() == [u(2010, 11, 7, 5)]
+    b = bars.bucket(df, "H4")
+    assert set(b["ts_close"].to_list()) == {u(2010, 11, 7, 10)}
+    assert set(b["ts_open"].to_list()) == {u(2010, 11, 7, 5)}
+    assert bars.make_bars(df, "H4").height == 0
 
 
 @pytest.mark.parametrize("tf", bars.TIMEFRAMES)
@@ -76,8 +81,9 @@ def test_no_bar_contains_its_future_through_dst(tf):
     rng = random.Random(7)
     base = u(2010, 3, 10)
     times = sorted({base + dt.timedelta(seconds=5 * rng.randrange(0, 12 * 17280 * 30)) for _ in range(4000)})
-    b = bars.make_bars(s5(times), tf)  # make_bars asserts the invariant itself
-    assert b["n_s5"].sum() == len(times)
+    frame = s5(times)
+    b = bars.make_bars(frame, tf)  # make_bars asserts the invariant itself
+    assert b["n_s5"].sum() == frame.filter(~bars.off_session_expr()).height
     assert b["ts_close"].is_sorted() and b["ts_close"].is_unique().all()
 
 
@@ -87,3 +93,17 @@ def test_future_leak_guard_fires(monkeypatch):
         pl.col("ts_close").dt.offset_by("-1m")))  # labels a bar one minute too early
     with pytest.raises(AssertionError, match="after its close"):
         bars.make_bars(s5([u(2010, 1, 4, 10, 0, 30)]), "M1")
+
+
+def test_fall_back_sunday_h4_close_at_ambiguous_one_am():
+    # 2010-11-07 00:30 EDT = 04:30 UTC sits in the 21:00->01:00 bar, which closes at the FIRST 01:00 (05:00 UTC)
+    late_sat = s5([u(2010, 11, 6, 21, 0)])  # Saturday 17:00 EDT: off-session, excluded, but bucket() must not raise
+    assert bars.make_bars(late_sat, "H4").height == 0
+    b = bars.bucket(s5([u(2010, 11, 7, 4, 30)]), "H4")
+    assert b["ts_close"].to_list() == [u(2010, 11, 7, 5)]
+    assert b["ts_open"].to_list() == [u(2010, 11, 7, 1)]
+
+
+def test_off_session_definition():
+    ts = pl.Series([u(2010, 1, 3, 21, 59), u(2010, 1, 3, 22, 0), u(2010, 1, 8, 21, 59), u(2010, 1, 8, 22, 0)]).cast(pl.Datetime("us", "UTC"))
+    assert pl.DataFrame({"ts": ts}).select(bars.off_session_expr())["ts"].to_list() == [True, False, False, True]

@@ -10,8 +10,23 @@ import polars as pl
 from tcn_alpha.data import candles, qa
 
 
+def analysable_years(years: list[int], instrument: str) -> tuple[list[int], list[int]]:
+    """Split requested years into (allowed, sealed). Sealed-holdout years (d-cd2c) are never analysed
+    before Gate 4; the allowed range is still passed through splits.guard as a second lock."""
+    from tcn_alpha.data import splits
+
+    sealed_year = splits.SPLIT.sealed_start.year
+    allowed = [y for y in years if y < sealed_year]
+    if allowed:
+        purpose = "development" if instrument in splits.EVALUATION_INSTRUMENTS else "pretrain"
+        splits.guard((dt.datetime(min(allowed), 1, 1, tzinfo=dt.timezone.utc),
+                      dt.datetime(max(allowed), 12, 31, 23, 59, 59, tzinfo=dt.timezone.utc)), purpose, instrument=instrument)
+    return allowed, [y for y in years if y >= sealed_year]
+
+
 def run(root: Path, instrument: str, years: list[int], granularity: str = "S5") -> pl.DataFrame:
     summary, all_gaps, all_spikes, all_days, profiles, lags = [], [], [], [], [], []
+    years, sealed = analysable_years(years, instrument)
     for year in years:
         lo, hi = dt.date(year, 1, 1), dt.date(year + 1, 1, 1)
         s5 = candles.load(root, instrument, granularity, lo, hi)
@@ -42,7 +57,8 @@ def run(root: Path, instrument: str, years: list[int], granularity: str = "S5") 
     for name, frames in (("gaps", all_gaps), ("spikes", all_spikes), ("days", all_days), ("spread_profile", profiles)):
         if frames:
             pl.concat(frames).write_parquet(out / f"{instrument}_{granularity}_{name}.parquet")
-    (out / f"{instrument}_{granularity}.md").write_text(render(instrument, granularity, summ, all_gaps, all_spikes))
+    note = f"\n\nSealed holdout years not analysed (d-cd2c, opened only after Gate 4): {sealed}\n" if sealed else ""
+    (out / f"{instrument}_{granularity}.md").write_text(render(instrument, granularity, summ, all_gaps, all_spikes) + note)
     return summ
 
 
@@ -76,7 +92,9 @@ def news_check(root: Path, instrument: str, granularity: str = "S5", weak_ratio:
     date/time, or simply a non-event). Nothing is changed automatically."""
     from tcn_alpha.data import news
 
-    ev = news.load_events()
+    from tcn_alpha.data import splits
+
+    ev = news.load_events().filter(pl.col("ts") < splits.SPLIT.sealed_start)  # never the sealed holdout
     rows = []
     for year in sorted(ev["ts"].dt.year().unique().to_list()):
         s5 = candles.load(root, instrument, granularity, dt.date(year, 1, 1), dt.date(year + 1, 1, 1))

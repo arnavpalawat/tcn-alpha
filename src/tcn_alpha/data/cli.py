@@ -109,35 +109,85 @@ def cmd_duka(args) -> int:
     return 0
 
 
+def _sealed_cutoff(d: dt.date) -> dt.date:
+    from tcn_alpha.data import splits
+
+    return min(d, splits.SPLIT.sealed_start.date())  # never analyse sealed holdout years (d-cd2c)
+
+
+def cmd_fxcm(args) -> int:
+    from tcn_alpha.data import fxcm
+
+    weeks = fxcm.sample_weeks(range(args.start.year, _sealed_cutoff(args.end).year))
+    log(f"FXCM {args.symbol}: {len(weeks)} weeks {weeks}")
+    log(f"FXCM {args.symbol}: {fxcm.download(data_dir(), args.symbol, weeks)}")
+    return 0
+
+
+def _reference_chunks(args, root):
+    """Yield reference M1 frames (ts_close, mid_c), one per downloaded file/day, before the sealed cutoff."""
+    import polars as pl
+
+    from tcn_alpha.data import dukascopy, fxcm
+
+    cutoff = dt.datetime.combine(_sealed_cutoff(args.end), dt.time(), dt.timezone.utc)
+    if args.source == "fxcm":
+        for year, week in fxcm.sample_weeks(range(args.start.year, cutoff.year)):
+            p = root / "external" / "fxcm" / "m1" / fxcm.rel_path(args.symbol, year, week)
+            if p.exists():
+                yield fxcm.parse(p.read_bytes()).filter(pl.col("ts_close") <= cutoff)
+        return
+    by_day: dict[dt.date, list] = {}
+    for h in _crosscheck_hours(args):
+        p = root / "external" / "dukascopy" / dukascopy.rel_path(args.symbol, h)
+        if h < cutoff and p.exists():
+            by_day.setdefault(h.date(), []).append(dukascopy.decode(p.read_bytes(), args.symbol, h))
+    for day in sorted(by_day):
+        yield dukascopy.to_m1(pl.concat(by_day[day]))
+
+
 def cmd_crosscheck(args) -> int:
     import polars as pl
 
-    from tcn_alpha.data import bars, candles, crosscheck, dukascopy, qa
+    from tcn_alpha.data import bars, candles, crosscheck, qa
 
     root, inst = data_dir(), args.instruments.split(",")[0]
-    hours = _crosscheck_hours(args)
-    ticks = []
-    for h in hours:
-        p = root / "external" / "dukascopy" / dukascopy.rel_path(args.symbol, h)
-        if p.exists():
-            ticks.append(dukascopy.decode(p.read_bytes(), args.symbol, h))
-    ref = dukascopy.to_m1(pl.concat(ticks))
-    lo, hi = min(hours).date(), max(hours).date() + dt.timedelta(days=1)
-    ours = bars.make_bars(candles.load(root, inst, args.gran, lo, hi), "M1").filter(pl.col("ts_close").is_in(ref["ts_close"]))
+    ours_parts, ref_parts = [], []
+    for ref in _reference_chunks(args, root):
+        if ref.height == 0:
+            continue
+        lo = ref["ts_close"].min().date() - dt.timedelta(days=1)
+        hi = ref["ts_close"].max().date() + dt.timedelta(days=1)
+        m1 = bars.make_bars(candles.load(root, inst, args.gran, lo, hi), "M1")
+        ours_parts.append(m1.filter(pl.col("ts_close").is_in(ref["ts_close"])).select("ts_close", "mid_c"))
+        ref_parts.append(ref.select("ts_close", "mid_c"))
+    if not ref_parts:
+        log(f"crosscheck: no {args.source} reference files found; run `tcn-data {'fxcm' if args.source == 'fxcm' else 'duka'}` first")
+        return 1
+    ours, ref = pl.concat(ours_parts).unique("ts_close"), pl.concat(ref_parts).unique("ts_close")
     pip = qa.pip_size(inst)
     summary, per_day = crosscheck.compare(ours, ref, pip)
     shift, scores = crosscheck.best_shift(ours, ref, pip)
+    per_year = (ours.join(ref, on="ts_close", suffix="_ref")
+                .with_columns(((pl.col("mid_c") - pl.col("mid_c_ref")) / pip).alias("d"))
+                .group_by(pl.col("ts_close").dt.year().alias("year"))
+                .agg(pl.len().alias("minutes"), pl.col("d").median().round(2).alias("median_diff"),
+                     pl.col("d").abs().mean().round(2).alias("mean_abs_diff")).sort("year"))
     out = root / "qa"
-    per_day.write_parquet(out / f"crosscheck_{inst}_dukascopy_days.parquet")
-    lines = [f"# Cross-check — OANDA {inst} vs Dukascopy {args.symbol} (M1 mid close)", "",
-             f"Sample: one seeded random week per year plus extra days {args.extra_days}; {ref.height} reference minutes.", "",
-             f"**Clock alignment:** best shift {shift:+d} min (0 = clocks agree). Mean |diff| by shift: "
+    out.mkdir(parents=True, exist_ok=True)
+    per_day.write_parquet(out / f"crosscheck_{inst}_{args.source}_days.parquet")
+    lines = [f"# Cross-check — OANDA {inst} vs {args.source} {args.symbol} (M1 mid close)", "",
+             f"Seeded random sample, development + validation years only (sealed holdout excluded, d-cd2c); "
+             f"{ref.height} reference minutes, {summary['matched_minutes']} matched.", "",
+             f"**Clock alignment:** best shift {shift:+d} min (0 = clocks agree). Mean |diff| pips by shift: "
              + ", ".join(f"{k:+d}: {v:.2f}" for k, v in scores.items() if v is not None), "", "## Summary", ""]
     lines += [f"- {k}: {v}" for k, v in summary.items()]
+    lines += ["", "## By year (pips, OANDA minus reference)", "", "| year | minutes | median_diff | mean_abs_diff |", "|---|---|---|---|"]
+    lines += [f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} |" for r in per_year.rows()]
     lines += ["", "## Worst days", "", "| date | minutes | mean_abs_diff | minutes_over_threshold |", "|---|---|---|---|"]
     lines += [f"| {r[0]} | {r[1]} | {r[2]:.2f} | {r[3]} |" for r in per_day.head(15).rows()]
-    (out / f"crosscheck_{inst}_dukascopy.md").write_text("\n".join(lines) + "\n")
-    log(f"crosscheck {inst}: shift {shift:+d}, {summary}")
+    (out / f"crosscheck_{inst}_{args.source}.md").write_text("\n".join(lines) + "\n")
+    log(f"crosscheck {inst} vs {args.source}: shift {shift:+d}, {summary}")
     return 0
 
 
@@ -166,12 +216,14 @@ def main(argv: list[str] | None = None) -> int:
         sp.set_defaults(fn=fn)
 
     for name, fn, text in (("duka", cmd_duka, "download Dukascopy sample for cross-checks"),
-                           ("crosscheck", cmd_crosscheck, "compare OANDA M1 against Dukascopy sample")):
+                           ("fxcm", cmd_fxcm, "download FXCM M1 sample for cross-checks"),
+                           ("crosscheck", cmd_crosscheck, "compare OANDA M1 against a reference sample")):
         sp = sub.add_parser(name, help=text)
         common(sp)
         sp.add_argument("--symbol", default="EURUSD")
         sp.add_argument("--extra-days", nargs="*", default=["2010-12-09", "2010-07-12", "2010-10-07"])
         sp.add_argument("--rps", type=float, default=0.2)
+        sp.add_argument("--source", choices=["fxcm", "dukascopy"], default="fxcm")
         sp.set_defaults(fn=fn)
 
     args = p.parse_args(argv)

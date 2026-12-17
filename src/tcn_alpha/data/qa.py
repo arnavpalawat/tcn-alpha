@@ -31,13 +31,12 @@ def prepare(s5: pl.DataFrame, instrument: str) -> pl.DataFrame:
         ((pl.col("bid_c") + pl.col("ask_c")) / 2).alias("mid"),
         pl.lit(pip).alias("pip"),
         ny.alias("ny"),
-        (ny + pl.duration(hours=7)).dt.weekday().alias("s_wd"),  # trading-day weekday, 6/7 = off-session
         ((ny - naive_utc).dt.total_hours() == -4).alias("us_dst"),
         ((ldn - naive_utc).dt.total_hours() == 1).alias("eu_dst"),
         (pl.col("ts").dt.hour().cast(I32) * 60 + pl.col("ts").dt.minute().cast(I32)).alias("utc_minute"),
         pl.col("ts").dt.year().alias("year"),
     ).with_columns(
-        (pl.col("s_wd") >= 6).alias("off_session"),
+        bars.off_session_expr().alias("off_session"),  # same definition the bar builder uses
         pl.when(pl.col("us_dst") & pl.col("eu_dst")).then(pl.lit("summer"))
         .when(~pl.col("us_dst") & ~pl.col("eu_dst")).then(pl.lit("winter"))
         .otherwise(pl.lit("mixed")).alias("regime"),

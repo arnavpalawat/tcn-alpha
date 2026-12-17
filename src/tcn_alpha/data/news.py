@@ -2,8 +2,9 @@
 
 Source of truth: `news_events.csv` next to this module, one row per release, every row
 citing the official page it came from. `time_source` says where the time came from:
-`official` (stated on that page) or `market` (the page gives no time; measured from the
-price reaction in our own S5 data, see `event_response`). Times are local to the publisher (`tz`), converted
+`official` (stated on that page or an official schedule notice), `market` (no official time;
+measured from the price reaction in our own S5 data, see `pick_time`), or `convention` (neither
+available; the period's documented convention, user decision d-3ff8). Weakest last. Times are local to the publisher (`tz`), converted
 with zoneinfo, so DST is handled per date.
 
 Causality: scheduled events are published months ahead, so "minutes to next event" may use
@@ -21,6 +22,7 @@ import polars as pl
 EVENTS_CSV = Path(__file__).with_name("news_events.csv")
 COLUMNS = ["event", "date", "time_local", "tz", "scheduled", "time_source", "source_url"]
 VALID_TZ = {"America/New_York", "Europe/Berlin"}
+TIME_SOURCES = ("official", "market", "convention")
 
 
 def load_events(path: Path = EVENTS_CSV) -> pl.DataFrame:
@@ -33,7 +35,7 @@ def load_events(path: Path = EVENTS_CSV) -> pl.DataFrame:
         pl.any_horizontal(pl.col(COLUMNS).is_null())
         | ~pl.col("tz").is_in(list(VALID_TZ))
         | ~pl.col("scheduled").is_in(["true", "false"])
-        | ~pl.col("time_source").is_in(["official", "market"])
+        | ~pl.col("time_source").is_in(list(TIME_SOURCES))
         | ~pl.col("time_local").str.contains(r"^\d{2}:\d{2}$")
         | ~pl.col("source_url").str.starts_with("https://")
     )
