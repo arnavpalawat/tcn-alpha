@@ -307,3 +307,48 @@ def test_slice_amd_london_sweep_of_the_asia_low():
     assert r["s1_event_id"] == "swp:M5:reg:M5:asia_low:2024-01-01" and r["killzone"] == "london"
     assert slices(res) == only("slice_amd")
     assert slices(run(long_path()))["slice_amd"] is False
+
+
+# ----------------------------------------------------------------------------- causality
+ALL_KZ = ("asia", "london", "ny_am", "london_close", "ny_pm")
+WIDE = dict(s1_swing_scales=("int", "ext"), killzones=ALL_KZ, warmup_days=0)  # permissive: many candidates on noise
+
+
+def cands(bars, htf, **kw):
+    return generate_setups(bars, "M5", SetupParams(**kw), suite=suite(bars, htf))
+
+
+def test_truncation_equivalence_on_the_hand_path():
+    path = long_path() + seg([12, 14, 13], 10)
+    full_bars = bars_of(path)
+    full = cands(full_bars, 1, **FAST)
+    assert full.height == 1
+    for k in (30, 46, 47, 50, 51, 56, 57, 58, 61):  # before S1, mid-setup, at S4 (idx 57), after
+        cut = full_bars.head(k)
+        t = cut["ts_close"][-1]
+        got = cands(cut, 1, **FAST)
+        assert got.equals(full.filter(pl.col("known_at") <= t)), k
+    assert cands(full_bars.head(57), 1, **FAST).height == 0 and cands(full_bars.head(58), 1, **FAST).height == 1
+
+
+@pytest.mark.parametrize("htf", [1, -1])
+def test_truncation_equivalence_on_noise_and_stage_invariants(htf):
+    bars = random_bars(700, seed=4, start=dt.datetime(2024, 1, 2, 0, 5, tzinfo=UTC))
+    full = cands(bars, htf, **WIDE)
+    assert full.height >= 3 and set(full["direction"]) == {htf}
+    assert full.filter(pl.col("direction") != htf).height == 0
+    for r in full.iter_rows(named=True):
+        assert r["s0_at"] <= r["s1_at"] < r["s2_at"] <= r["s3_at"] < r["s4_at"] == r["known_at"]
+        assert (r["tp"] - r["entry_ref"]) * r["direction"] > 0 and (r["entry_ref"] - r["sl"]) * r["direction"] > 0 and r["rr"] > 0
+    assert full["candidate_id"].n_unique() == full.height
+    for k in (150, 301, 420, 555, 699):
+        t = bars["ts_close"][k - 1]
+        got = cands(bars.head(k), htf, **WIDE)
+        assert got.equals(full.filter(pl.col("known_at") <= t)), k
+
+
+def test_nothing_after_known_at_is_read():
+    path = long_path()
+    base = cands(bars_of(path), 1, **FAST)
+    wild = bars_of(path[:58] + [(10, 80, -60, 30), (30, 90, -80, -50)] * 5)  # same history to S4, chaos after it
+    assert cands(wild, 1, **FAST).equals(base)
