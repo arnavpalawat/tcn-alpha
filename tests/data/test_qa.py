@@ -117,3 +117,20 @@ def test_news_check_flags_event_without_reaction(tmp_path, monkeypatch):
     by = dict(zip(out["event"].to_list(), out["ratio"].to_list()))
     assert by["NFP"] > 10 and by["CPI"] < 1.5
     assert "CPI" in (tmp_path / "qa" / "news_EUR_USD.md").read_text()
+
+
+def test_qa_never_analyses_sealed_years():
+    from tcn_alpha.data import qa_report
+
+    allowed, sealed = qa_report.analysable_years([2021, 2022, 2023, 2024, 2025, 2026], "EUR_USD")
+    assert allowed == [2021, 2022, 2023] and sealed == [2024, 2025, 2026]
+
+
+def test_qa_report_skips_sealed_year_data(tmp_path, monkeypatch):
+    from tcn_alpha.data import qa_report
+
+    seen = []
+    monkeypatch.setattr(qa_report.candles, "load", lambda root, inst, g, lo, hi: seen.append(lo.year) or candles.with_flags(pl.DataFrame(schema=candles.SCHEMA)))
+    qa_report.run(tmp_path, "EUR_USD", [2023, 2024])
+    assert seen == [2023]
+    assert "Sealed holdout years not analysed" in (tmp_path / "qa" / "EUR_USD_S5.md").read_text()
