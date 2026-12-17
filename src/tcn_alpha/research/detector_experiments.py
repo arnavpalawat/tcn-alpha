@@ -250,3 +250,67 @@ def log_comparisons(experiment: str, params: Mapping, rows: Sequence[Mapping], *
         trials.log_trial(experiment, _clean({**params, **key}), metrics=_clean({k: r[k] for k in res_keys if k in r}),
                          log_path=log_path)
     return len(rows)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# experiment 2: round numbers vs placebo grid (Osler design)
+
+ROUND_FAMILIES = {"round_00": (100.0, 0.0), "round_50": (100.0, 50.0)}  # (spacing_pips, offset_pips)
+
+
+def grid_crossings(ba: BarArrays, spacing_pips: float, offset_pips: float, *, refractory: int,
+                   exclude_near_50: float | None = None, pip: float = PIP) -> tuple[np.ndarray, np.ndarray]:
+    """Bars whose MID CLOSE crosses a grid line `offset + k*spacing` (pips) versus the previous close.
+
+    Known at the bar close (zero lag). Returns (bar idx, +1 up / -1 down). A line is re-armed only `refractory` bars
+    after its last accepted crossing (price chopping around a line is one event, and overlapping forward windows would
+    inflate n). With `exclude_near_50`, lines within that many pips of a 00/50 line are dropped (placebo purity).
+    """
+    x = ba.mid_c / pip
+    f = np.floor((x - offset_pips) / spacing_pips + 1e-9)
+    moved = np.flatnonzero(f[1:] != f[:-1]) + 1
+    last: dict[int, int] = {}
+    idx, dirs = [], []
+    for i in moved:
+        up = x[i] > x[i - 1]
+        k = int(f[i] if up else f[i - 1])  # the line actually crossed (highest if up, lowest if down)
+        if exclude_near_50 is not None:
+            r = (offset_pips + k * spacing_pips) % 50.0
+            if min(r, 50.0 - r) <= exclude_near_50:
+                continue
+        if k in last and i - last[k] < refractory:
+            continue
+        last[k] = int(i)
+        idx.append(int(i))
+        dirs.append(1 if up else -1)
+    return np.array(idx, dtype=np.int64), np.array(dirs, dtype=np.int64)
+
+
+def round_number_experiment(bars: pl.DataFrame, cost_fn: CostFn, *, horizons: Sequence[int] = (3, 6, 12),
+                            target_pips: float = 5.0, refractory: int | None = None, placebo_spacing: float = 17.0,
+                            placebo_offset: float = 5.0, placebo_exclude: float = 2.0, n_boot: int = 2000, seed: int = 0,
+                            log_path: Path | None = None, log: bool = True) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Forward move after crossing 00 / 50 lines vs crossing the placebo grid. Direction = the crossing direction, so
+    positive = continuation (Osler SR150). Returns (observations, comparison):
+      observations: one row per (crossing, horizon) with `family`, + forward_returns columns
+      comparison  : per (family, horizon, metric): real-vs-placebo diff with bootstrap CI (baseline='placebo') and
+                    real-vs-zero (baseline='zero'); net_pips rows are net of cost_fn, gross_pips rows are not."""
+    ba = BarArrays.from_frame(bars)
+    ref = refractory if refractory is not None else max(horizons)
+    fams = {**ROUND_FAMILIES, PLACEBO: (placebo_spacing, placebo_offset)}
+    obs = []
+    for fam, (sp, off) in fams.items():
+        idx, d = grid_crossings(ba, sp, off, refractory=ref, exclude_near_50=placebo_exclude if fam == PLACEBO else None)
+        obs.append(forward_returns(ba, idx, d, horizons, cost_fn, target_pips=target_pips).with_columns(family=pl.lit(fam)))
+    obs_df = pl.concat(obs)
+    plc = obs_df.filter(pl.col("family") == PLACEBO)
+    rows: list[dict] = []
+    for fam in ROUND_FAMILIES:
+        real = obs_df.filter(pl.col("family") == fam)
+        for base in (plc, None):
+            rows += compare(real, base, keys={"experiment": "round_numbers", "family": fam}, n_boot=n_boot, seed=seed)
+    cmp_df = pl.DataFrame(rows)
+    params = {"horizons": list(horizons), "target_pips": target_pips, "refractory": ref, "placebo_spacing": placebo_spacing,
+              "placebo_offset": placebo_offset, "placebo_exclude": placebo_exclude, "n_boot": n_boot, "seed": seed}
+    log_comparisons("p2_6_round_numbers", params, rows, log_path=log_path, enabled=log)
+    return obs_df, cmp_df
