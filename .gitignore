@@ -1,2 +1,17 @@
 /.brain/
 /.worktrees/
+
+# Secrets: real credentials live only in .env (copy from .env.template)
+.env
+.env.*
+!.env.template
+
+# Market data: downloaded and derived datasets, never committed
+/data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
