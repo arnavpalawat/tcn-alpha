@@ -215,3 +215,107 @@ def run_jobs(
         log_outcome(experiment, spec, outcome, log_path)
         outcomes.append(outcome)
     return outcomes
+
+
+# --------------------------------------------------------------------------------------
+# Holdout-safe staging: only a dev/val-only extract may ever leave the machine.
+# --------------------------------------------------------------------------------------
+
+
+def build_extract(
+    out_dir: Path,
+    *,
+    instrument: str,
+    tfs: Sequence[str],
+    start: dt.datetime,
+    purpose: str = "development",
+    root: Path | None = None,
+    split: splits.SplitConfig = splits.SPLIT,
+) -> list[Path]:
+    """Write per-year parquet files (same layout as `bars.bars_path`) holding ONLY pre-sealed bars.
+
+    Reads go through `splits.load_bars` (end=None means up to the sealed boundary, no token), so the
+    guard applies on the request and on the result; the extract is then re-verified by
+    `assert_extract_clean`.
+    """
+    import polars as pl
+
+    from tcn_alpha.data import bars
+
+    written: list[Path] = []
+    for tf in tfs:
+        df = splits.load_bars(instrument, tf, start, None, purpose, root=root, split=split)
+        for year in sorted(set(df["ts_close"].dt.year().to_list())) if df.height else []:
+            p = bars.bars_path(Path(out_dir), instrument, tf, year)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            df.filter(pl.col("ts_close").dt.year() == year).write_parquet(p)
+            written.append(p)
+    assert_extract_clean(written, split=split)
+    return written
+
+
+def assert_extract_clean(paths: Iterable[Path], *, split: splits.SplitConfig = splits.SPLIT) -> None:
+    """Refuse an upload unless every file is a parquet whose timestamps all precede the sealed range."""
+    import polars as pl
+
+    for p in map(Path, paths):
+        if p.suffix != ".parquet" or p.name.startswith("."):
+            raise splits.HoldoutViolation(f"refusing to upload non-parquet/hidden file {p.name!r}")
+        df = pl.read_parquet(p)
+        for col, dtype in df.schema.items():
+            if not isinstance(dtype, pl.Datetime):
+                continue
+            hi = df[col].max()
+            if hi is None:
+                continue
+            if hi.tzinfo is None:
+                hi = hi.replace(tzinfo=dt.timezone.utc)
+            if hi >= split.sealed_start:
+                raise splits.HoldoutViolation(
+                    f"{p.name}: column {col!r} reaches {hi.isoformat()} >= sealed start "
+                    f"{split.sealed_start.isoformat()}; sealed data must never be uploaded"
+                )
+
+
+# --------------------------------------------------------------------------------------
+# Cost guard
+# --------------------------------------------------------------------------------------
+
+# ESTIMATE ONLY, deliberately conservative. Modal bills per second by resource (GPU/CPU/memory); this
+# is NOT a quote. Check https://modal.com/pricing and set `rate_usd_per_job_hour` accordingly.
+DEFAULT_RATE_USD_PER_JOB_HOUR = 1.50
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    backend: str
+    n_jobs: int
+    est_hours_per_job: float
+    rate_usd_per_job_hour: float
+    budget_usd: float | None
+
+    @property
+    def est_cost_usd(self) -> float:
+        return self.n_jobs * self.est_hours_per_job * self.rate_usd_per_job_hour
+
+    def describe(self) -> str:
+        return (
+            f"[{self.backend}] {self.n_jobs} jobs x {self.est_hours_per_job} h x "
+            f"${self.rate_usd_per_job_hour}/job-h = ~${self.est_cost_usd:.2f} (budget ${self.budget_usd}); "
+            "rate is an estimate, verify at modal.com/pricing"
+        )
+
+
+def check_budget(plan: RunPlan) -> RunPlan:
+    """Raise BudgetExceeded if the estimated cost exceeds the budget (or inputs are unusable)."""
+    if plan.budget_usd is None or plan.budget_usd <= 0:
+        raise BudgetExceeded("budget_usd is required and must be positive for Modal runs")
+    if plan.est_hours_per_job <= 0 or plan.rate_usd_per_job_hour <= 0:
+        raise BudgetExceeded("est_hours_per_job and rate_usd_per_job_hour must be positive")
+    if plan.est_cost_usd > plan.budget_usd:
+        raise BudgetExceeded(f"{plan.describe()} exceeds the budget; refusing to launch")
+    return plan

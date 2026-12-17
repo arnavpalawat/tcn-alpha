@@ -74,3 +74,42 @@ def test_determinism_and_pool(tmp_path):
     p = mr.run_jobs(jobs, "local", experiment="e", log_path=tmp_path / "p.jsonl", max_parallel=2)
     assert a == b == p
     assert a[0]["result"] != a[1]["result"]  # different seeds differ
+
+
+def _bars(path, times):
+    import polars as pl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"ts_close": times}).with_columns(pl.col("ts_close").dt.replace_time_zone("UTC")).write_parquet(path)
+    return path
+
+
+def test_extract_excludes_sealed_and_verifies(tmp_path):
+    from tcn_alpha.data import bars
+
+    src = tmp_path / "src"
+    for y, ts in ((2023, dt.datetime(2023, 6, 1)), (2024, dt.datetime(2024, 6, 1))):
+        _bars(bars.bars_path(src, "EUR_USD", "M5", y), [ts])
+    files = mr.build_extract(tmp_path / "out", instrument="EUR_USD", tfs=["M5"],
+                             start=dt.datetime(2023, 1, 1, tzinfo=UTC), root=src)
+    assert [p.stem for p in files] == ["2023"]
+    mr.assert_extract_clean(files)
+
+
+def test_upload_with_sealed_timestamps_refused(tmp_path):
+    bad = _bars(tmp_path / "2024.parquet", [dt.datetime(2023, 12, 31), dt.datetime(2024, 1, 1)])
+    with pytest.raises(PermissionError, match="sealed"):
+        mr.assert_extract_clean([bad])
+    other = tmp_path / ".env"
+    other.write_text("OANDA_API_TOKEN=x")
+    with pytest.raises(PermissionError):
+        mr.assert_extract_clean([other])
+
+
+def test_budget_guard():
+    ok = mr.RunPlan("modal", 10, 0.5, 1.5, 30.0)
+    assert mr.check_budget(ok) is ok  # 7.5 <= 30
+    with pytest.raises(mr.BudgetExceeded):
+        mr.check_budget(mr.RunPlan("modal", 100, 1.0, 1.5, 30.0))  # 150 > 30
+    with pytest.raises(mr.BudgetExceeded):
+        mr.check_budget(mr.RunPlan("modal", 1, 1.0, 1.5, None))
