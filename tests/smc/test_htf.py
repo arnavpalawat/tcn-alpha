@@ -1,6 +1,7 @@
 import datetime as dt
 import math
 import random
+import zoneinfo
 
 import polars as pl
 import pytest
@@ -113,6 +114,43 @@ def test_aggregation_matches_bars_make_bars_across_dst(fri, sun):
     assert parities == {0, 1}  # H4 closes sit on odd UTC hours in EDT and even ones in EST: both offsets occur
 
 
+# In-session-only bars (Sun 17:00 NY -> Fri 17:00 NY, 120 h) on both sides of the NY clock change. Completion
+# instants must sit on the 17:00 NY roll (H4: 17/21/01/05/09/13 NY; D: 17; W: Friday 17) in NY LOCAL time, which
+# moves by an hour in UTC between the two weeks.
+NY = zoneinfo.ZoneInfo("America/New_York")
+SESSION = [(dt.datetime(2024, 3, 10, 21, 0, tzinfo=UTC), 21), (dt.datetime(2024, 11, 3, 22, 0, tzinfo=UTC), 22)]
+
+
+@pytest.mark.parametrize("start,utc_roll_hour", SESSION, ids=["edt_after_spring_forward", "est_after_fall_back"])
+def test_h4_d_w_bucket_boundaries_at_ny_1700_across_dst(start, utc_roll_hour):
+    s5 = _s5([(start, 120)], 1)
+    m5 = bars_mod.make_bars(s5, "M5")
+    det = HTFAlignment("M5", ("H1", "H4", "D", "W"), n_int=2, n_ext=5)
+    run_detector(det, m5)
+    for h, n_expected in (("H1", 120), ("H4", 30), ("D", 5), ("W", 1)):
+        ref = {r["ts_close"]: r for r in bars_mod.make_bars(s5, h).iter_rows(named=True)}
+        got = det.completed(h)
+        assert len(got) == n_expected == len(ref), h
+        for g in got:
+            r = ref[g["ts_close"]]
+            assert g["ts_open"] == r["ts_open"] and not g["late"] and g["completed_at"] == g["ts_close"]
+            for k in ("mid_o", "mid_h", "mid_l", "mid_c"):
+                assert g[k] == pytest.approx(r[k]), (h, g["ts_close"], k)
+    for g in det.completed("H4"):
+        c = g["ts_close"].astimezone(NY)
+        assert (c.hour, c.minute) in {(h, 0) for h in (1, 5, 9, 13, 17, 21)}
+        assert g["ts_close"] - g["ts_open"] == dt.timedelta(hours=4)
+    assert [g["ts_close"].astimezone(NY).hour for g in det.completed("H4")][:6] == [21, 1, 5, 9, 13, 17]
+    for g in det.completed("D"):
+        c = g["ts_close"].astimezone(NY)
+        assert (c.hour, c.minute) == (17, 0) and g["ts_close"].hour == utc_roll_hour
+        assert g["ts_close"] - g["ts_open"] == dt.timedelta(hours=24)
+    (w,) = det.completed("W")
+    wc = w["ts_close"].astimezone(NY)
+    assert (wc.weekday(), wc.hour, wc.minute) == (4, 17, 0) and w["ts_close"].hour == utc_roll_hour
+    assert w["ts_open"] == start  # Sunday 17:00 NY open
+
+
 # ------------------------------------------------------------------ hand-built HTF trend
 W = 0.0001
 
@@ -194,3 +232,30 @@ def test_missing_closing_ltf_bar_completes_at_next_bucket_first_bar():
     ts = gapped["ts_close"].to_list()
     assert all(res.features["htf_H1_int_state"][j] == 0 for j in range(ts.index(nxt)))
     assert res.features["htf_H1_int_state"][ts.index(nxt)] == first.direction
+
+
+# ------------------------------------------------------------------ ext-scale HTF break actually fires
+def test_ext_scale_htf_breaks_fire_and_match_the_htf_structure_reference():
+    h1 = zig(UP)
+    cfg = dict(n_int=40, n_ext=2)  # only the ext scale can confirm pivots on this path
+    ref = run_detector(MarketStructure("H1", **cfg), make_bars(h1, minutes=60, start=dt.datetime(2024, 1, 2, 1, 0, tzinfo=UTC)))
+    ref_ev = [e for s in ref.steps for e in s.events if e.attrs["scale"] == "ext"]
+    assert [(e.type, e.direction) for e in ref_ev] == [("bos", 1), ("bos", 1), ("choch", -1), ("bos", -1)]
+    m5 = make_bars(h1_to_m5(h1))
+    res = run_detector(HTFAlignment("M5", ("H1",), htf_scale="ext", ltf_scale="ext", **cfg), m5)
+    evs = [e for s in res.steps for e in s.events]
+    assert all(e.attrs["scale"] == "ext" and e.tf == "H1" for e in evs)  # no int-scale HTF event exists here
+    assert [(e.type, e.direction, e.price) for e in evs] == [(e.type, e.direction, e.price) for e in ref_ev]
+    ts = m5["ts_close"].to_list()
+    f = res.features
+    for e in evs:
+        i = ts.index(e.known_at)
+        assert e.known_at == dt.datetime.fromisoformat(e.attrs["htf_close"]) and not e.attrs["late"]
+        assert f["htf_H1_ext_state"][i] == e.direction
+        if e.attrs["state_before"] != e.direction:
+            assert f["htf_H1_ext_bars_since_change"][i] == 0
+    first = ts.index(evs[0].known_at)
+    assert all(f["htf_H1_ext_state"][j] == 0 for j in range(first))  # constant through every forming bar before
+    assert set(f["htf_H1_int_state"].to_list()) == {0}  # int scale never confirms a pivot with n_int=40
+    choch = next(e for e in evs if e.type == "choch")
+    assert f["htf_H1_ext_state"][ts.index(choch.known_at)] == -1 and f["htf_H1_ext_state"][ts.index(choch.known_at) - 1] == 1
