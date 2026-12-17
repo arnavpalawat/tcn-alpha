@@ -284,3 +284,9 @@ def test_report_renders_every_section_on_synthetic_results(planted, tmp_path):
         assert h in md
     assert "| real (rule-only SMC) | 120 |" in md and "nan" not in md.lower().replace("nan%", "")
     assert md.count("\n|") > 40 and "Label vs engine consistency: OK" in md
+
+
+def test_cli_parser_only_no_data_access():
+    """The real-data entry point is parsed here, never executed."""
+    a = bl.build_parser().parse_args(["--candidates", "c.parquet", "--horizon", "24", "--k-draws", "50"])
+    assert (a.horizon, a.k_draws, a.w2, a.end) == (24, 50, 24, "2022-01-01")

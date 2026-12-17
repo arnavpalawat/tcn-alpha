@@ -597,3 +597,53 @@ def write_report(res: BaselineResult, path: Path, title: str = "P2.5 baselines (
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_report(res, title), encoding="utf-8")
     return path
+
+
+# ---- CLI (REAL-DATA RUN: launched by the lead after Gate 1; never run during development) ---------
+def build_parser():
+    import argparse
+
+    p = argparse.ArgumentParser(prog="python -m tcn_alpha.research.baselines", description=__doc__.split("\n")[0])
+    p.add_argument("--candidates", type=Path, required=True, help="parquet of P2.3 candidates")
+    p.add_argument("--horizon", type=int, required=True, help="vertical barrier in entry-TF bars")
+    p.add_argument("--w2", type=int, default=24, help="placebo-zone S4 window; use the generator's W2")
+    p.add_argument("--k-draws", type=int, default=200)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--exclude-bars", type=int, default=12)
+    p.add_argument("--test-span-days", type=int, default=90)
+    p.add_argument("--start", default="2010-01-01", help="UTC date, development window start")
+    p.add_argument("--end", default="2022-01-01", help="UTC date, exclusive; the guard blocks sealed data")
+    p.add_argument("--setup-params", type=Path, help="JSON of SetupParams.as_dict(), stored in every trial")
+    p.add_argument("--log-path", type=Path, help="trial log (default: the project log)")
+    p.add_argument("--no-engine", action="store_true", help="skip the label-vs-engine replay (slow on real data)")
+    p.add_argument("--time-tol-R", type=float, default=0.1, help="time-exit R tolerance (weekend gaps)")
+    p.add_argument("--out", type=Path, default=Path("reports/baselines/report.md"))
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    import json
+
+    from tcn_alpha import config
+    from tcn_alpha.backtest.costs import CostModel
+    from tcn_alpha.backtest.engine import load_data
+
+    a = build_parser().parse_args(argv)
+    utc = dt.timezone.utc
+    start, end = (dt.datetime.fromisoformat(x).replace(tzinfo=utc) for x in (a.start, a.end))
+    cands = pl.read_parquet(a.candidates).filter((pl.col("known_at") >= start) & (pl.col("known_at") < end))
+    bars, s5 = {}, None
+    for tf in cands["tf"].unique():
+        bars[tf], s5_tf = load_data("EUR_USD", tf, start, end, "development")
+        s5 = s5_tf if s5 is None else s5
+    cfg = BaselineConfig(horizon=a.horizon, k_draws=a.k_draws, seed=a.seed, exclude_bars=a.exclude_bars,
+                         w2_bars=a.w2, test_span=dt.timedelta(days=a.test_span_days))
+    setup = json.loads(a.setup_params.read_text()) if a.setup_params else None
+    res = run_baselines(cands, bars, s5, cfg, CostModel.from_data_root(config.data_dir()), setup_params=setup,
+                        log_path=a.log_path, engine_check=not a.no_engine, time_tol_R=a.time_tol_R)
+    print(write_report(res, a.out))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
