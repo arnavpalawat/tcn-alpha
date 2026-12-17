@@ -41,7 +41,11 @@ class Costs:
         return SPR
 
     def slippage(self, ts, side, kind):
+        # mirrors the real P2.1 contract: tz-aware ts, side +-1, known kind, non-negative magnitude
+        if ts.tzinfo is None or side not in (1, -1) or kind not in self.k:
+            raise ValueError("bad slippage() arguments")
         self.calls.append((ts, side, kind))
+        assert self.k[kind] >= 0
         return self.k[kind]
 
     def commission(self, units):
