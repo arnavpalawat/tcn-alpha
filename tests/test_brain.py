@@ -16,7 +16,8 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAM
            "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
 
-class BrainTest(unittest.TestCase):
+class BrainCase(unittest.TestCase):
+    """Throwaway repo + brain; helpers only (no tests)."""
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "proj"
@@ -63,7 +64,8 @@ class BrainTest(unittest.TestCase):
     def text(self):
         return (self.bdir / "BRAIN.md").read_text()
 
-    # ------------------------------------------------------------------
+
+class BrainTest(BrainCase):
     def test_init_creates_orphan_branch_worktree(self):
         self.assertTrue((self.bdir / "BRAIN.md").exists())
         # orphan: brain branch shares no history with main
@@ -207,6 +209,27 @@ class BrainTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no direct commits on `main`", r.stderr)
         self.sh("git", "commit", "-qm", "x", env={"BRAIN_SKIP": "1"})
+
+    def test_merge_commit_on_main_allowed_direct_commit_blocked(self):
+        wt = self.feature(files=("shared.txt",))
+        (self.repo / "shared.txt").write_text("base\n")
+        self.sh("git", "add", "shared.txt")
+        self.sh("git", "commit", "-qm", "base", env={"BRAIN_SKIP": "1"})
+        (wt / "shared.txt").write_text("feature\n")
+        self.sh("git", "add", "-A", cwd=wt)
+        self.sh("git", "commit", "-qm", "feature side", cwd=wt)
+        (self.repo / "shared.txt").write_text("main side\n")
+        self.sh("git", "commit", "-qam", "main side", env={"BRAIN_SKIP": "1"})
+        r = self.sh("git", "merge", "-q", "feat/x", check=False)
+        self.assertNotEqual(r.returncode, 0)  # conflict
+        (self.repo / "shared.txt").write_text("resolved\n")
+        self.sh("git", "add", "shared.txt")
+        self.sh("git", "commit", "-qm", "Merge feat/x")  # integrator resolution passes
+        (self.repo / "y.txt").write_text("y\n")
+        self.sh("git", "add", "y.txt")
+        r = self.sh("git", "commit", "-qm", "y", check=False)
+        self.assertIn("no direct commits on `main`", r.stderr)
+        self.assertIn("humans only", r.stderr)
 
     def test_precommit_requires_claim(self):
         wt = self.tmp / "unclaimed"

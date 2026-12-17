@@ -1,0 +1,530 @@
+# smc-ml work-package map: the single source of truth for what can run concurrently.
+# Read by `scripts/brain wp ...` from the committed `main` version, so every branch sees one plan.
+# Narrative, roles and protocol: docs/ROADMAP.md. Live status lives in the brain (roadmap-state.json).
+#
+# Fields: id · phase · lane · title · deps (WP ids that must be MERGED to main first) ·
+# decisions (user decision keys that must be settled) · paths (claimed on start) · deliverable ·
+# kind = "work" (default) | "gate" (only the user approves; see ROADMAP.md §Gates)
+#
+# Rule: code for a later phase may start before an earlier gate; anything that CONSUMES gated
+# results (real-data conclusions) must list that gate in deps.
+
+[decisions]
+Q2 = "Data split: development / validation / sealed holdout years"
+D1 = "Order block definition"
+D2 = "Wick vs close for breaks and mitigation"
+D3 = "Detection prices: mid for geometry, bid/ask by side for breaches?"
+D4 = "Relevant swing for BOS/CHoCH, CHoCH flip timing, internal/external scales"
+D5 = "Day boundary and timezone (17:00 NY rollover?)"
+D6 = "Sweep labels confirmed with lag N?"
+D7 = "Killzone table and Asian range window"
+D8 = "Keep breakers / OTE, or drop for continuous pd_pos?"
+Q3 = "Account size, risk per trade, jurisdiction"
+Q4 = "Live kill criteria (drawdown / backtest divergence)"
+
+# ------------------------------------------------------------------ pre-phase
+[[wp]]
+id = "H.1"
+phase = -1
+lane = "integrator"
+title = "Merge pending branches into main; delete merged branches"
+deps = []
+paths = []
+deliverable = "main contains brain tooling, roadmap, env setup; stale branches gone"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 0: data
+[[wp]]
+id = "P0.1"
+phase = 0
+lane = "data"
+title = "Package scaffold: uv, Python 3.12, src/smc_ml, pytest, config/paths"
+deps = ["H.1"]
+paths = ["pyproject.toml", "src/smc_ml/__init__.py", "src/smc_ml/config.py", "tests/conftest.py"]
+deliverable = "`uv run pytest` green; shared data/ and .env paths in config"
+
+[[wp]]
+id = "P0.2"
+phase = 0
+lane = "data"
+title = "OANDA S5 bid/ask downloader: raw store + manifest (EURUSD 2010→, GBPUSD, USDJPY)"
+deps = ["P0.1"]
+paths = ["src/smc_ml/data/oanda.py", "src/smc_ml/data/download.py", "tests/data"]
+deliverable = "Resumable download into data/raw with a manifest; throttled client"
+
+[[wp]]
+id = "P0.3"
+phase = 0
+lane = "data"
+title = "Decode raw S5 to Parquet + QA report (gaps, spikes, weekends, DST)"
+deps = ["P0.2"]
+paths = ["src/smc_ml/data/decode.py", "src/smc_ml/data/qa.py", "reports/data-qa"]
+deliverable = "Partitioned S5 Parquet; QA report in reports/data-qa"
+
+[[wp]]
+id = "P0.4"
+phase = 0
+lane = "data"
+title = "Bar builder: bid/ask/mid OHLC + spread, M1…W, close-labelled, FX-day aligned, ATR"
+deps = ["P0.1"]
+decisions = ["D3", "D5"]
+paths = ["src/smc_ml/data/bars.py", "tests/data/test_bars.py"]
+deliverable = "Bar schema published to brain Contracts; builder tested on synthetic S5"
+
+[[wp]]
+id = "P0.5"
+phase = 0
+lane = "data"
+title = "Cross-source spot check vs Dukascopy/HistData (user downloads samples manually)"
+deps = ["P0.3"]
+paths = ["src/smc_ml/data/crosscheck.py", "reports/crosscheck"]
+deliverable = "Price/spread difference report on sampled weeks"
+
+[[wp]]
+id = "P0.6"
+phase = 0
+lane = "data"
+title = "Spread profile by minute of day and DST regime (spec exp. 3, validates T3)"
+deps = ["P0.3", "P0.4", "P0.8"]
+paths = ["src/smc_ml/data/spread_profile.py", "reports/spread"]
+deliverable = "Median/p90/p99 spread by UTC minute per DST regime"
+
+[[wp]]
+id = "P0.7"
+phase = 0
+lane = "data"
+title = "News v1: fixed schedule of NFP, CPI, FOMC, ECB (2010→)"
+deps = ["P0.1"]
+paths = ["src/smc_ml/data/news.py", "data_static/news"]
+deliverable = "Event table (UTC) with tz-correct release times"
+
+[[wp]]
+id = "P0.8"
+phase = 0
+lane = "validation"
+title = "Data splits + holdout guard (loaders refuse sealed dates)"
+deps = ["P0.1"]
+decisions = ["Q2"]
+paths = ["src/smc_ml/data/splits.py", "tests/data/test_splits.py"]
+deliverable = "Split definition in Contracts; every loader goes through the guard"
+
+[[wp]]
+id = "G0"
+phase = 0
+lane = "integrator"
+title = "Gate 0: data QA, cross-source difference, spread profile reviewed"
+deps = ["P0.3", "P0.5", "P0.6", "P0.7"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 3: harness (runs early, in parallel)
+[[wp]]
+id = "P3.1"
+phase = 3
+lane = "validation"
+title = "Trial log: every experiment/parameter variant recorded (feeds DSR/PBO)"
+deps = ["P0.1"]
+paths = ["src/smc_ml/validation/trials.py", "tests/validation/test_trials.py"]
+deliverable = "Append-only trial log API used by all experiments"
+
+[[wp]]
+id = "P3.2"
+phase = 3
+lane = "validation"
+title = "Purged + embargoed walk-forward CV, sample-uniqueness weights"
+deps = ["P0.8"]
+paths = ["src/smc_ml/validation/cv.py", "tests/validation/test_cv.py"]
+deliverable = "Fold generator respecting label overlap and the holdout guard"
+
+[[wp]]
+id = "P3.3"
+phase = 3
+lane = "validation"
+title = "Deflated Sharpe, PBO (CSCV), SPA vs random-entry / flat"
+deps = ["P3.1"]
+paths = ["src/smc_ml/validation/stats.py", "tests/validation/test_stats.py"]
+deliverable = "Stat functions with reference-value tests"
+
+[[wp]]
+id = "P3.4"
+phase = 3
+lane = "validation"
+title = "Harness verification on synthetic known-edge / no-edge data"
+deps = ["P3.2", "P3.3"]
+paths = ["src/smc_ml/validation/synthetic.py", "tests/validation/test_harness.py", "reports/harness"]
+deliverable = "Report: harness detects planted edge, rejects none"
+
+[[wp]]
+id = "G3"
+phase = 3
+lane = "integrator"
+title = "Gate 3: harness verified"
+deps = ["P3.4"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 1: detectors
+[[wp]]
+id = "P1.0"
+phase = 1
+lane = "detectors"
+title = "Detector framework: event record, incremental interface, T1 truncation harness, T4/T5, fixtures"
+deps = ["P0.4"]
+paths = ["src/smc_ml/smc/core.py", "src/smc_ml/smc/testing.py", "tests/smc/test_core.py"]
+deliverable = "Event record in Contracts; generic T1 test any detector plugs into"
+
+[[wp]]
+id = "P1.1"
+phase = 1
+lane = "detectors"
+title = "Chart viewer for detector sign-off (bars + events overlay)"
+deps = ["P0.4"]
+paths = ["src/smc_ml/viz"]
+deliverable = "Renders any detector's events on bars for a date range"
+
+[[wp]]
+id = "P1.A"
+phase = 1
+lane = "detectors-time"
+title = "Time features: killzones, opens, rollover, news windows (spec D11)"
+deps = ["P1.0", "P0.7"]
+decisions = ["D5", "D7"]
+paths = ["src/smc_ml/smc/time.py", "tests/smc/test_time.py"]
+deliverable = "Deterministic time features + T3 DST test"
+
+[[wp]]
+id = "P1.B"
+phase = 1
+lane = "detectors-levels"
+title = "Level registry: PDH/PDL…, session H/L, round numbers + placebo grid (spec D6)"
+deps = ["P1.0"]
+decisions = ["D5", "D7"]
+paths = ["src/smc_ml/smc/registry.py", "tests/smc/test_registry.py"]
+deliverable = "Append-only registry + per-bar distance features (T5)"
+
+[[wp]]
+id = "P1.C1"
+phase = 1
+lane = "detectors-structure"
+title = "Swing pivots, internal/external scales (spec D1)"
+deps = ["P1.0"]
+decisions = ["D4"]
+paths = ["src/smc_ml/smc/swings.py", "tests/smc/test_swings.py"]
+deliverable = "Confirmed pivots stamped at known_at"
+
+[[wp]]
+id = "P1.C2"
+phase = 1
+lane = "detectors-structure"
+title = "Structure state + BOS/CHoCH (spec D2, D3)"
+deps = ["P1.C1", "P1.D1"]
+decisions = ["D2", "D4"]
+paths = ["src/smc_ml/smc/structure.py", "tests/smc/test_structure.py"]
+deliverable = "Structure state and break events with displacement attrs"
+
+[[wp]]
+id = "P1.C3"
+phase = 1
+lane = "detectors-structure"
+title = "HTF alignment on completed HTF bars (spec D5) + T2 test"
+deps = ["P1.C2"]
+paths = ["src/smc_ml/smc/htf.py", "tests/smc/test_htf.py"]
+deliverable = "htf_state/aligned features; T2 passes"
+
+[[wp]]
+id = "P1.D1"
+phase = 1
+lane = "detectors-imbalance"
+title = "Displacement (spec D4)"
+deps = ["P1.0"]
+paths = ["src/smc_ml/smc/displacement.py", "tests/smc/test_displacement.py"]
+deliverable = "disp flag + disp_score"
+
+[[wp]]
+id = "P1.D2"
+phase = 1
+lane = "detectors-imbalance"
+title = "FVG + fill state (spec D8)"
+deps = ["P1.0"]
+decisions = ["D2"]
+paths = ["src/smc_ml/smc/fvg.py", "tests/smc/test_fvg.py"]
+deliverable = "FVG events with running fill state"
+
+[[wp]]
+id = "P1.E1"
+phase = 1
+lane = "detectors-imbalance"
+title = "Order block + mitigation (spec D9)"
+deps = ["P1.C2", "P1.D2"]
+decisions = ["D1", "D2", "D8"]
+paths = ["src/smc_ml/smc/orderblock.py", "tests/smc/test_orderblock.py"]
+deliverable = "OB events with disp/fvg_left/liquidity_taken attrs"
+
+[[wp]]
+id = "P1.E2"
+phase = 1
+lane = "detectors-levels"
+title = "EQH/EQL + sweep vs breakout (spec D6, D7)"
+deps = ["P1.B", "P1.C1"]
+decisions = ["D6"]
+paths = ["src/smc_ml/smc/sweep.py", "tests/smc/test_sweep.py"]
+deliverable = "Sweep events with delayed-confirmation class"
+
+[[wp]]
+id = "P1.E3"
+phase = 1
+lane = "detectors-structure"
+title = "Dealing range + pd_pos (spec D10)"
+deps = ["P1.C1"]
+decisions = ["D8"]
+paths = ["src/smc_ml/smc/dealing_range.py", "tests/smc/test_dealing_range.py"]
+deliverable = "Continuous pd_pos + retracement depth"
+
+[[wp]]
+id = "G1"
+phase = 1
+lane = "integrator"
+title = "Gate 1: T1–T6 pass; user signs off detector charts"
+deps = ["G0", "P1.1", "P1.A", "P1.C3", "P1.E1", "P1.E2", "P1.E3"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 2: setups, labels, raw edge
+[[wp]]
+id = "P2.1"
+phase = 2
+lane = "backtest"
+title = "Cost model: spread by time of day + slippage, OANDA pricing"
+deps = ["G0", "P0.6"]
+paths = ["src/smc_ml/backtest/costs.py", "tests/backtest/test_costs.py"]
+deliverable = "Cost function used by backtester and labels"
+
+[[wp]]
+id = "P2.2"
+phase = 2
+lane = "backtest"
+title = "Event-driven bid/ask backtester with the interface live trading reuses"
+deps = ["P0.4", "P2.1"]
+paths = ["src/smc_ml/backtest/engine.py", "src/smc_ml/backtest/broker.py", "tests/backtest/test_engine.py"]
+deliverable = "Broker interface in Contracts; simulator implements it"
+
+[[wp]]
+id = "P2.3"
+phase = 2
+lane = "labels"
+title = "Setup generator S0→S4 (spec §5) + named-composite slices"
+deps = ["G1"]
+paths = ["src/smc_ml/labels/setups.py", "tests/labels/test_setups.py"]
+deliverable = "Candidate table stamped at S4.known_at with SL/TP"
+
+[[wp]]
+id = "P2.4"
+phase = 2
+lane = "labels"
+title = "Triple-barrier labels, intra-bar ties resolved with S5 bars"
+deps = ["P2.3", "P2.1"]
+paths = ["src/smc_ml/labels/barrier.py", "tests/labels/test_barrier.py"]
+deliverable = "Labels with horizon, tie and censoring rules"
+
+[[wp]]
+id = "P2.5"
+phase = 2
+lane = "research"
+title = "Rule-only SMC backtest + random-entry and placebo-zone baselines"
+deps = ["P2.2", "P2.4", "P3.1"]
+paths = ["src/smc_ml/research/baselines.py", "reports/baselines"]
+deliverable = "Net-of-cost results, every run in the trial log"
+
+[[wp]]
+id = "P2.6"
+phase = 2
+lane = "research"
+title = "Detector-level experiments: round numbers, sweep base rates, displacement continuation (spec §10: 2, 4, 6)"
+deps = ["P1.B", "P1.E2", "P1.D1", "P2.1", "P3.1"]
+paths = ["src/smc_ml/research/detector_experiments.py", "reports/experiments"]
+deliverable = "Each effect vs placebo, net of costs"
+
+[[wp]]
+id = "P2.7"
+phase = 2
+lane = "research"
+title = "Premise test: linear head concept vs placebo features; FVG/OB vs random zones (spec §10: 1, 5)"
+deps = ["P2.4", "P3.2", "P3.1"]
+paths = ["src/smc_ml/research/premise.py", "reports/premise"]
+deliverable = "Does concept info beat placebo? (decides the bottleneck premise)"
+
+[[wp]]
+id = "G2"
+phase = 2
+lane = "integrator"
+title = "Gate 2: raw edge known; premise go / pivot / stop decided by user"
+deps = ["P2.5", "P2.6", "P2.7", "G3"]
+paths = []
+deliverable = "User decision recorded in brain"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 4: models
+[[wp]]
+id = "P4.1"
+phase = 4
+lane = "models"
+title = "Dataset builder: concept features + context joined on known_at"
+deps = ["G2"]
+paths = ["src/smc_ml/models/dataset.py", "tests/models/test_dataset.py"]
+deliverable = "Feature/label matrices per fold; join test on known_at"
+
+[[wp]]
+id = "P4.2"
+phase = 4
+lane = "models-gbm"
+title = "LightGBM + logistic baselines on concept features"
+deps = ["P4.1"]
+paths = ["src/smc_ml/models/gbm.py", "tests/models/test_gbm.py"]
+deliverable = "OOS predictions per fold, logged trials"
+
+[[wp]]
+id = "P4.3"
+phase = 4
+lane = "models-net"
+title = "Concept-bottleneck TCN: encoder pretrain (GBPUSD/USDJPY ok) then joint"
+deps = ["P4.1"]
+paths = ["src/smc_ml/models/cbm.py", "tests/models/test_cbm.py"]
+deliverable = "OOS predictions + concept-accuracy and leakage diagnostics"
+
+[[wp]]
+id = "P4.4"
+phase = 4
+lane = "models-net"
+title = "Unconstrained same-size net (upper bound) + concept correlation check"
+deps = ["P4.3"]
+paths = ["src/smc_ml/models/unconstrained.py", "reports/models"]
+deliverable = "Gap between bottleneck and unconstrained net"
+
+[[wp]]
+id = "P4.5"
+phase = 4
+lane = "models"
+title = "Ensemble/stacker on OOS preds, isotonic calibration, fractional Kelly sizing"
+deps = ["P4.2", "P4.3"]
+paths = ["src/smc_ml/models/ensemble.py", "src/smc_ml/models/sizing.py", "tests/models/test_ensemble.py"]
+deliverable = "Calibrated, sized signals with abstain-on-disagreement"
+
+[[wp]]
+id = "P4.6"
+phase = 4
+lane = "infra"
+title = "Modal runner for parallel walk-forward × ensemble runs"
+deps = ["P3.2"]
+paths = ["src/smc_ml/infra/modal_runner.py"]
+deliverable = "Same job runs locally (MPS) or on Modal"
+
+[[wp]]
+id = "G4"
+phase = 4
+lane = "integrator"
+title = "Gate 4: beats all baselines after costs on most folds; DSR significant"
+deps = ["P4.4", "P4.5"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 5: holdout
+[[wp]]
+id = "P5.1"
+phase = 5
+lane = "research"
+title = "Open the sealed holdout exactly once; frozen model, frozen params"
+deps = ["G4"]
+paths = ["reports/holdout"]
+deliverable = "Single holdout report"
+
+[[wp]]
+id = "G5"
+phase = 5
+lane = "integrator"
+title = "Gate 5: go / no-go"
+deps = ["P5.1"]
+paths = []
+deliverable = "User decision"
+kind = "gate"
+
+# ------------------------------------------------------------------ live track (starts after the detector framework)
+[[wp]]
+id = "L.1"
+phase = 6
+lane = "live"
+title = "OANDA streaming → same bar builder → same incremental detectors"
+deps = ["P0.4", "P1.0", "P0.2"]
+paths = ["src/smc_ml/live/stream.py", "tests/live/test_stream.py"]
+deliverable = "Live bars/events identical to backtest on replayed data"
+
+[[wp]]
+id = "L.2"
+phase = 6
+lane = "live"
+title = "Execution adapter implementing the backtest broker interface + risk layer, kill switch, news blackout"
+deps = ["L.1", "P2.2"]
+decisions = ["Q3", "Q4"]
+paths = ["src/smc_ml/live/execution.py", "src/smc_ml/live/risk.py", "tests/live/test_risk.py"]
+deliverable = "Practice-account orders through the shared interface"
+
+[[wp]]
+id = "L.3"
+phase = 6
+lane = "live"
+title = "Live-vs-backtest drift monitoring (fills, slippage, signal agreement)"
+deps = ["L.2"]
+paths = ["src/smc_ml/live/drift.py", "reports/drift"]
+deliverable = "Daily drift report"
+
+[[wp]]
+id = "P6.1"
+phase = 6
+lane = "live"
+title = "OANDA practice run, 2–3 months"
+deps = ["G5", "L.3"]
+paths = ["reports/practice"]
+deliverable = "Practice results vs backtest"
+
+[[wp]]
+id = "G6"
+phase = 6
+lane = "integrator"
+title = "Gate 6: fills and slippage match backtest assumptions"
+deps = ["P6.1"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
+[[wp]]
+id = "P7.1"
+phase = 7
+lane = "live"
+title = "Live at minimum size with hard risk limits"
+deps = ["G6"]
+decisions = ["Q3", "Q4"]
+paths = ["reports/live"]
+deliverable = "Live expectancy tracking"
+
+[[wp]]
+id = "G7"
+phase = 7
+lane = "integrator"
+title = "Gate 7: expectancy holds"
+deps = ["P7.1"]
+paths = []
+deliverable = "User decision"
+kind = "gate"
+
+# ------------------------------------------------------------------ scalping branch
+[[wp]]
+id = "S.1"
+phase = 4
+lane = "research"
+title = "Scalping cost gate: M1 entries vs OANDA spreads"
+deps = ["G4", "P2.1"]
+paths = ["src/smc_ml/research/scalping.py", "reports/scalping"]
+deliverable = "Pass/fail on costs; drop scalping if it fails"
