@@ -1,0 +1,6 @@
+#!/bin/sh
+# Keep the shared BRAIN.md within budget. Enforcement for agents without Claude Code hooks (e.g. Codex).
+[ "$BRAIN_SKIP" = "1" ] && exit 0
+root=$(git rev-parse --show-toplevel)
+[ -x "$root/scripts/brain" ] || exit 0
+exec "$root/scripts/brain" hook-precommit

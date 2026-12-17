@@ -1,0 +1,85 @@
+# AGENTS.md — smc-ml
+
+Every agent (Claude Code, Codex, subagents, cloud sessions) works here like a SWE on a team:
+its own branch, shared knowledge, explicit hand-offs. The shared knowledge is **the brain**.
+
+## The brain (read first, always)
+
+`BRAIN.md` is one living file holding everything a new agent needs: what the project is right now,
+current schemas/contracts, who is working on what, open messages, decisions, and recently shipped work.
+
+- It lives on the orphan `brain` branch, checked out as its own worktree (`scripts/brain path`).
+  Every branch's agents share **the same physical file**, so you see other agents' updates instantly.
+- **Never edit BRAIN.md by hand.** All writes go through `scripts/brain`, which locks, commits, and
+  (if an upstream is set) syncs it. Hand edits race with other agents.
+- It has a hard **line budget (250)**. It shrinks itself mechanically (stale claims, old messages,
+  old done items → `archive/`). If it's still over budget, *you* must compact it semantically
+  (see "Compaction" below). The archive is greppable but is never auto-loaded.
+
+Setup (once per clone): `scripts/brain init`
+
+## Protocol
+
+**1. Start of session**
+- Read the brain: `scripts/brain read` (Claude Code gets it automatically via the SessionStart hook).
+- Check your messages: `scripts/brain inbox --agent <you>`.
+- Search before building: if Recently Done, Active Work, or Contracts already cover your task,
+  reuse it, or message the owner. Don't redo it.
+
+**2. Claim before you work**
+```sh
+scripts/brain claim "build OHLCV loader" --files src/data/ tests/data/ --agent <you>
+# prints a claim id, e.g. w-3f2a
+```
+- The claim fails (exit 3) if your files overlap another agent's claim. Resolve it with
+  `scripts/brain msg`, narrow `--files`, or use `--force` only if the overlap is deliberate and
+  you've messaged the other agent.
+- Identity: `--agent` (or `BRAIN_AGENT`), default = your branch name. Use one agent per branch.
+
+**3. Work on your own branch, in your own worktree**
+```sh
+git worktree add ../smc-ml-<slug> -b feat/<slug> main
+```
+- Never work directly on `main`. Keep commits atomic and feature-scoped (see your global rules).
+- Stay inside your claimed paths. If you need to change something outside them, especially a
+  contract, message the owner first and don't edit their files.
+
+**4. Communicate through the brain**
+| When | Command |
+|---|---|
+| You need something from another agent | `scripts/brain msg --to <agent> "…"` (`--to all` to broadcast) |
+| You handled a message | `scripts/brain ack <m-id> --reply "…"` |
+| You made a choice others must follow | `scripts/brain decide "X because Y" [--supersedes d-id]` |
+| You changed or added a schema, interface, or data format | rewrite **Contracts** (below) **and** `msg --to all` |
+| The project's shape changed | rewrite **Snapshot** |
+
+Rewrite a free-text section:
+```sh
+scripts/brain read Contracts > /tmp/c.md   # edit the copy
+scripts/brain replace-section Contracts --archive-old < /tmp/c.md
+```
+
+**5. Finish**
+- `scripts/brain done <w-id> "what shipped, where, any follow-ups"`, or
+  `scripts/brain release <w-id> --reason "…"` if you abandon the task.
+- Before you merge or open a PR, re-read Contracts and Messages so you don't merge against a stale contract.
+
+## What belongs in the brain
+
+Write what a *fresh* agent needs to avoid duplicate work and broken integrations. Nothing more.
+- **Contracts**: latest version only. Use file paths plus one-line shapes, e.g.
+  `bars: parquet, cols ts(utc ns), open, high, low, close, volume — src/data/schema.py`. Don't paste large code.
+- **Snapshot**: at most ~20 lines. Replace it; don't append.
+- Don't add logs, transcripts, TODO dumps, or anything already obvious from the code or `git log`.
+
+## Compaction (keeping context minimal)
+
+1. Mechanical: `scripts/brain compact`. This also runs automatically in the Claude Code Stop hook and
+   the git pre-commit hook whenever the file is over budget.
+2. Semantic (required if it's still over budget; the Stop hook / pre-commit will block until then):
+   rewrite the bloated sections via `replace-section --archive-old`, keeping only what's still true and
+   needed. Merge related decisions, drop superseded detail, and shorten the Snapshot. Then run `scripts/brain check`.
+
+## Command reference
+`scripts/brain -h` · init · path · read [section] · status · claim · done · release · msg · inbox ·
+ack · decide · replace-section · compact · check

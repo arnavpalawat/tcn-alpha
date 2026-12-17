@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""brain — shared, self-compacting context for every agent working on this repo.
+
+BRAIN.md lives on the orphan `brain` branch, checked out once as its own worktree
+(default: ../<repo>-brain). Every agent on every branch reads and writes that one
+physical file, so coordination is visible instantly instead of after a merge.
+
+All writes go through this script: lock -> (pull) -> read -> modify -> write -> commit
+-> (push) -> unlock. Never edit BRAIN.md by hand; use `replace-section` instead.
+
+Run `scripts/brain -h` for the command list.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+BRANCH = "brain"
+BUDGET = int(os.environ.get("BRAIN_BUDGET", "250"))          # max lines in BRAIN.md
+STALE_CLAIM_HOURS = int(os.environ.get("BRAIN_STALE_HOURS", "72"))
+MSG_MAX_DAYS = 14
+DONE_KEEP, DONE_MAX_DAYS = 15, 14
+DECISIONS_KEEP = 25
+
+SECTIONS = ["Snapshot", "Contracts", "Active Work", "Messages", "Decisions", "Recently Done"]
+ITEM_RE = re.compile(r"^- \[([a-z])-([0-9a-f]{4,})\] (\S+)")
+SEP = " · "
+
+TEMPLATE = """# BRAIN — shared agent context
+<!-- Managed by scripts/brain. Do not hand-edit; use `scripts/brain replace-section`. -->
+Last compacted: never
+
+## Snapshot
+_What the project is right now. Replace, never append. Keep under ~20 lines._
+- Repo bootstrapped with the agent brain. No product code yet. Project purpose: TBD.
+
+## Contracts
+_Current schemas, data formats and interfaces (latest version only). Point to files; don't paste big code._
+- (none yet)
+
+## Active Work
+_One line per claim. Check here BEFORE starting anything. `scripts/brain claim`._
+
+## Messages
+_Agent-to-agent notes. Delete with `scripts/brain ack` once handled._
+
+## Decisions
+_"Chose X because Y". Supersede rather than contradict. `scripts/brain decide`._
+
+## Recently Done
+_Shipped work so nobody redoes it. Expires into archive/. `scripts/brain done`._
+"""
+
+
+class BrainError(SystemExit):
+    def __init__(self, msg: str, code: int = 1):
+        print(f"brain: {msg}", file=sys.stderr)
+        super().__init__(code)
+
+
+# ---------------------------------------------------------------- git helpers
+def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise BrainError(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def git_ok(*args: str, cwd: Path | None = None) -> bool:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
+
+
+def common_dir() -> Path:
+    return Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def main_root() -> Path:
+    # The main worktree is the parent of the shared .git dir (non-bare repos).
+    return common_dir().parent
+
+
+def find_brain_dir() -> Path | None:
+    if os.environ.get("BRAIN_DIR"):
+        return Path(os.environ["BRAIN_DIR"]).resolve()
+    path = None
+    for line in git("worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[len("worktree "):])
+        elif line == f"branch refs/heads/{BRANCH}" and path is not None:
+            return path
+    return None
+
+
+def brain_dir() -> Path:
+    d = find_brain_dir()
+    if d is None or not (d / "BRAIN.md").exists():
+        raise BrainError("brain not initialized here. Run: scripts/brain init", 2)
+    return d
+
+
+def current_branch() -> str:
+    b = git("branch", "--show-current", check=False)
+    return b or "detached"
+
+
+def has_upstream(d: Path) -> bool:
+    return git_ok("rev-parse", "--abbrev-ref", "@{u}", cwd=d)
+
+
+# ---------------------------------------------------------------- document model
+class Doc:
+    def __init__(self, text: str):
+        self.header: list[str] = []
+        self.sections: dict[str, list[str]] = {}
+        cur = None
+        for line in text.splitlines():
+            if line.startswith("## "):
+                cur = line[3:].strip()
+                self.sections[cur] = []
+            elif cur is None:
+                self.header.append(line)
+            else:
+                self.sections[cur].append(line)
+        for s in SECTIONS:
+            self.sections.setdefault(s, [])
+
+    def render(self) -> str:
+        out = list(self.header)
+        for name, lines in self.sections.items():
+            body = list(lines)
+            while body and body[-1].strip() == "":
+                body.pop()
+            out += [f"## {name}", *body, ""]
+        return "\n".join(out).rstrip() + "\n"
+
+    def items(self, section: str) -> list[str]:
+        return [l for l in self.sections[section] if ITEM_RE.match(l)]
+
+    def add(self, section: str, line: str) -> None:
+        body = self.sections[section]
+        while body and body[-1].strip() == "":
+            body.pop()
+        body.append(line)
+
+    def remove(self, section: str, item_id: str) -> str | None:
+        for i, l in enumerate(self.sections[section]):
+            m = ITEM_RE.match(l)
+            if m and f"{m.group(1)}-{m.group(2)}" == item_id:
+                return self.sections[section].pop(i)
+        return None
+
+    def find(self, item_id: str) -> tuple[str, str] | None:
+        for s in self.sections:
+            for l in self.items(s):
+                m = ITEM_RE.match(l)
+                if f"{m.group(1)}-{m.group(2)}" == item_id:
+                    return s, l
+        return None
+
+    def set_compacted(self, ts: str) -> None:
+        self.header = [l for l in self.header if not l.startswith("Last compacted:")]
+        while self.header and self.header[-1].strip() == "":
+            self.header.pop()
+        self.header += [f"Last compacted: {ts}", ""]
+
+    def line_count(self) -> int:
+        return len(self.render().splitlines())
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
+
+
+def stamp(t: dt.datetime | None = None) -> str:
+    return (t or now()).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def parse_stamp(s: str) -> dt.datetime | None:
+    for fmt in ("%Y-%m-%dT%H:%MZ", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s, fmt).replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def item_time(line: str) -> dt.datetime | None:
+    m = ITEM_RE.match(line)
+    return parse_stamp(m.group(3)) if m else None
+
+
+def clean(s: str) -> str:
+    # The separator and newlines are structural; strip them from free text.
+    return " ".join(s.replace("·", "-").split())
+
+
+def new_id(prefix: str, doc: Doc) -> str:
+    while True:
+        i = f"{prefix}-{secrets.token_hex(2)}"
+        if doc.find(i) is None:
+            return i
+
+
+# ---------------------------------------------------------------- transaction
+@contextmanager
+def transaction(action: str):
+    """Exclusive read-modify-write of BRAIN.md, serialized across all local worktrees."""
+    d = brain_dir()
+    lock_path = common_dir() / "brain.lock"
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            upstream = has_upstream(d)
+            if upstream and not git_ok("pull", "--rebase", "--quiet", cwd=d):
+                git("rebase", "--abort", cwd=d, check=False)
+                print("brain: warning: pull failed; writing on local copy only", file=sys.stderr)
+            f = d / "BRAIN.md"
+            doc = Doc(f.read_text())
+            archived: list[str] = []
+            yield doc, archived
+            f.write_text(doc.render())
+            if archived:
+                month = now().strftime("%Y-%m")
+                a = d / "archive" / f"{month}.md"
+                a.parent.mkdir(exist_ok=True)
+                with open(a, "a") as af:
+                    af.write(f"\n### {stamp()} — {action}\n" + "\n".join(archived) + "\n")
+            git("add", "-A", cwd=d)
+            if not git_ok("diff", "--cached", "--quiet", cwd=d):
+                git("commit", "--quiet", "-m", f"brain: {action}", cwd=d)
+                if upstream and not git_ok("push", "--quiet", cwd=d):
+                    print("brain: warning: push failed; will retry on next write", file=sys.stderr)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------- path overlap
+def norm(p: str) -> str:
+    return p.strip().strip("/").removeprefix("./")
+
+
+def overlaps(a: str, b: str) -> bool:
+    a, b = norm(a), norm(b)
+    if not a or not b:
+        return True  # empty = whole repo
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def claim_fields(line: str) -> dict:
+    parts = line.split(SEP)
+    # - [w-xxxx] <ts> · @agent · branch · task · files: a, b
+    f = {"agent": parts[1].lstrip("@") if len(parts) > 1 else "",
+         "branch": parts[2] if len(parts) > 2 else "",
+         "task": parts[3] if len(parts) > 3 else "", "files": []}
+    for p in parts[4:]:
+        if p.startswith("files: "):
+            f["files"] = [x for x in (s.strip() for s in p[7:].split(",")) if x]
+    return f
+
+
+# ---------------------------------------------------------------- commands
+def cmd_init(a):
+    existing = find_brain_dir()
+    if existing and (existing / "BRAIN.md").exists():
+        print(f"brain already initialized at {existing}")
+    else:
+        path = Path(a.path) if a.path else main_root().parent / f"{main_root().name}-brain"
+        if path.exists() and any(path.iterdir()):
+            raise BrainError(f"{path} exists and is not empty")
+        if git_ok("show-ref", "--verify", "--quiet", f"refs/heads/{BRANCH}"):
+            git("worktree", "add", str(path), BRANCH)
+        elif git_ok("show-ref", "--verify", "--quiet", f"refs/remotes/origin/{BRANCH}"):
+            git("worktree", "add", "--track", "-b", BRANCH, str(path), f"origin/{BRANCH}")
+        else:
+            git("worktree", "add", "--orphan", "-b", BRANCH, str(path))
+            (path / "BRAIN.md").write_text(TEMPLATE)
+            (path / "archive").mkdir(exist_ok=True)
+            (path / "archive" / ".gitkeep").write_text("")
+            git("add", "-A", cwd=path)
+            git("commit", "--quiet", "-m", "brain: initialize", cwd=path)
+        print(f"brain initialized at {path}")
+    hooks = main_root() / ".githooks"
+    if hooks.is_dir() and git("config", "--get", "core.hooksPath", check=False) != ".githooks":
+        git("config", "core.hooksPath", ".githooks")
+        print("git hooks enabled (core.hooksPath=.githooks)")
+    d = find_brain_dir()
+    if d and not has_upstream(d):
+        print("note: brain is local-only. To share it with remote/cloud agents, run once:\n"
+              f"  git -C {d} push -u origin {BRANCH}")
+
+
+def cmd_path(a):
+    print(brain_dir())
+
+
+def cmd_read(a):
+    d = brain_dir()
+    if has_upstream(d):
+        with open(common_dir() / "brain.lock", "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            git_ok("pull", "--rebase", "--quiet", cwd=d)
+    text = (d / "BRAIN.md").read_text()
+    if a.section:
+        doc = Doc(text)
+        if a.section not in doc.sections:
+            raise BrainError(f"no section '{a.section}'. Sections: {', '.join(doc.sections)}")
+        print("\n".join(doc.sections[a.section]).strip())
+    else:
+        print(text, end="")
+
+
+def cmd_claim(a):
+    files = [norm(x) for x in a.files] if a.files else []
+    agent = a.agent or os.environ.get("BRAIN_AGENT") or current_branch()
+    branch = a.branch or current_branch()
+    with transaction(f"claim {clean(a.task)[:50]}") as (doc, _):
+        conflicts = []
+        for line in doc.items("Active Work"):
+            f = claim_fields(line)
+            if f["agent"] == agent:
+                continue
+            theirs = f["files"] or [""]
+            mine = files or [""]
+            if any(overlaps(x, y) for x in mine for y in theirs):
+                conflicts.append(line)
+        if conflicts and not a.force:
+            print("brain: claim overlaps existing work:", file=sys.stderr)
+            for c in conflicts:
+                print("  " + c, file=sys.stderr)
+            print("Coordinate first: `scripts/brain msg --to <agent> \"...\"`, "
+                  "narrow --files, or re-run with --force if intentional.", file=sys.stderr)
+            raise SystemExit(3)
+        cid = new_id("w", doc)
+        line = SEP.join([f"- [{cid}] {stamp()}", f"@{agent}", branch, clean(a.task)])
+        if files:
+            line += SEP + "files: " + ", ".join(files)
+        doc.add("Active Work", line)
+    print(cid)
+
+
+def _take_claim(doc: Doc, cid: str) -> str:
+    line = doc.remove("Active Work", cid)
+    if line is None:
+        raise BrainError(f"no active claim {cid}")
+    return line
+
+
+def cmd_done(a):
+    with transaction(f"done {a.id}") as (doc, _):
+        f = claim_fields(_take_claim(doc, a.id))
+        xid = new_id("x", doc)
+        doc.add("Recently Done", SEP.join([f"- [{xid}] {stamp()}", f"@{f['agent']}",
+                                           f["branch"], clean(a.summary)]))
+    print(xid)
+
+
+def cmd_release(a):
+    with transaction(f"release {a.id}") as (doc, archived):
+        line = _take_claim(doc, a.id)
+        archived.append(f"[released{': ' + clean(a.reason) if a.reason else ''}] {line}")
+
+
+def cmd_msg(a):
+    sender = a.sender or os.environ.get("BRAIN_AGENT") or current_branch()
+    with transaction(f"msg {sender}->{a.to}") as (doc, _):
+        mid = new_id("m", doc)
+        doc.add("Messages", SEP.join([f"- [{mid}] {stamp()}", f"@{sender} → @{a.to.lstrip('@')}",
+                                      clean(a.text)]))
+    print(mid)
+
+
+def cmd_inbox(a):
+    agent = (a.agent or os.environ.get("BRAIN_AGENT") or current_branch()).lstrip("@")
+    doc = Doc((brain_dir() / "BRAIN.md").read_text())
+    for line in doc.items("Messages"):
+        if f"→ @{agent}{SEP}" in line or f"→ @all{SEP}" in line:
+            print(line)
+
+
+def cmd_ack(a):
+    with transaction(f"ack {a.id}") as (doc, archived):
+        line = doc.remove("Messages", a.id)
+        if line is None:
+            raise BrainError(f"no message {a.id}")
+        archived.append(f"[acked{': ' + clean(a.reply) if a.reply else ''}] {line}")
+
+
+def cmd_decide(a):
+    with transaction("decide") as (doc, archived):
+        if a.supersedes:
+            old = doc.remove("Decisions", a.supersedes)
+            if old is None:
+                raise BrainError(f"no decision {a.supersedes}")
+            archived.append(f"[superseded] {old}")
+        did = new_id("d", doc)
+        doc.add("Decisions", f"- [{did}] {now():%Y-%m-%d}{SEP}{clean(a.text)}")
+    print(did)
+
+
+def cmd_replace_section(a):
+    if a.section not in SECTIONS:
+        raise BrainError(f"unknown section '{a.section}'. Sections: {', '.join(SECTIONS)}")
+    body = sys.stdin.read()
+    if any(l.startswith("## ") for l in body.splitlines()):
+        raise BrainError("section body may not contain '## ' headings")
+    with transaction(f"rewrite {a.section}") as (doc, archived):
+        old = [l for l in doc.sections[a.section] if l.strip()]
+        if a.archive_old and old:
+            archived += [f"[{a.section} before rewrite]"] + old
+        doc.sections[a.section] = body.rstrip("\n").splitlines()
+
+
+def mechanical_compact(doc: Doc, archived: list[str]) -> int:
+    t = now()
+    moved = 0
+
+    def expire(section, pred, label):
+        nonlocal moved
+        for line in list(doc.items(section)):
+            if pred(line):
+                doc.sections[section].remove(line)
+                archived.append(f"[{label}] {line}")
+                moved += 1
+
+    def older(line, delta):
+        ts = item_time(line)
+        return ts is not None and t - ts > delta
+
+    expire("Active Work", lambda l: older(l, dt.timedelta(hours=STALE_CLAIM_HOURS)), "stale claim")
+    expire("Messages", lambda l: older(l, dt.timedelta(days=MSG_MAX_DAYS)), "expired message")
+    expire("Recently Done", lambda l: older(l, dt.timedelta(days=DONE_MAX_DAYS)), "done")
+    for section, keep, label in (("Recently Done", DONE_KEEP, "done"),
+                                 ("Decisions", DECISIONS_KEEP, "old decision")):
+        items = doc.items(section)
+        for line in items[: max(0, len(items) - keep)]:  # oldest first (appended in order)
+            doc.sections[section].remove(line)
+            archived.append(f"[{label}] {line}")
+            moved += 1
+    doc.set_compacted(stamp(t))
+    return moved
+
+
+def over_budget_message(n: int, d: Path) -> str:
+    return (f"BRAIN.md is {n} lines; budget is {BUDGET}. Mechanical compaction is not enough.\n"
+            "Compact it semantically now:\n"
+            "  1. `scripts/brain read` and find verbose/obsolete content "
+            "(usually Snapshot, Contracts, Decisions).\n"
+            "  2. Rewrite it with `scripts/brain replace-section <Section> --archive-old < file` "
+            "keeping only what a new agent needs to avoid duplicate work and broken contracts.\n"
+            "  3. `scripts/brain check` until it passes. Old text stays greppable in "
+            f"{d}/archive/.")
+
+
+def cmd_compact(a):
+    with transaction("compact") as (doc, archived):
+        moved = mechanical_compact(doc, archived)
+        n = doc.line_count()
+    print(f"compacted: {moved} item(s) archived; {n}/{BUDGET} lines")
+    if n > BUDGET:
+        print(over_budget_message(n, brain_dir()), file=sys.stderr)
+        raise SystemExit(1)
+
+
+def cmd_check(a):
+    d = brain_dir()
+    n = Doc((d / "BRAIN.md").read_text()).line_count()
+    if n > BUDGET:
+        print(over_budget_message(n, d), file=sys.stderr)
+        raise SystemExit(1)
+    print(f"ok: {n}/{BUDGET} lines")
+
+
+def cmd_status(a):
+    doc = Doc((brain_dir() / "BRAIN.md").read_text())
+    print(f"{doc.line_count()}/{BUDGET} lines")
+    for s in ("Active Work", "Messages", "Decisions", "Recently Done"):
+        print(f"  {s}: {len(doc.items(s))}")
+
+
+# ---------------------------------------------------------------- hooks
+def cmd_hook_session_start(a):
+    d = find_brain_dir()
+    if d is None or not (d / "BRAIN.md").exists():
+        print("[brain] Shared agent brain is not initialized in this clone. "
+              "Run `scripts/brain init` before starting work (see AGENTS.md).")
+        return
+    print("[brain] Shared context for all agents (from the `brain` branch). Follow the "
+          "protocol in AGENTS.md: check Active Work and Messages before starting, claim your task, "
+          "record done/decisions/contract changes via scripts/brain.\n")
+    print((d / "BRAIN.md").read_text(), end="")
+
+
+def cmd_hook_stop(a):
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        payload = {}
+    if payload.get("stop_hook_active"):
+        return  # already blocked once this turn; don't loop
+    d = find_brain_dir()
+    if d is None or not (d / "BRAIN.md").exists():
+        return
+    if Doc((d / "BRAIN.md").read_text()).line_count() <= BUDGET:
+        return
+    with transaction("auto-compact") as (doc, archived):
+        mechanical_compact(doc, archived)
+        n = doc.line_count()
+    if n > BUDGET:
+        print(over_budget_message(n, d), file=sys.stderr)
+        raise SystemExit(2)  # Claude Code: blocks stop and feeds stderr back to the agent
+
+
+def cmd_hook_precommit(a):
+    d = find_brain_dir()
+    if d is None or not (d / "BRAIN.md").exists():
+        return
+    if Doc((d / "BRAIN.md").read_text()).line_count() <= BUDGET:
+        return
+    with transaction("auto-compact") as (doc, archived):
+        mechanical_compact(doc, archived)
+        n = doc.line_count()
+    if n > BUDGET:
+        print(over_budget_message(n, d), file=sys.stderr)
+        print("(bypass once with BRAIN_SKIP=1 git commit ...)", file=sys.stderr)
+        raise SystemExit(1)
+
+
+# ---------------------------------------------------------------- cli
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="brain", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="create/attach the brain worktree"); s.add_argument("--path"); s.set_defaults(fn=cmd_init)
+    sub.add_parser("path", help="print brain worktree path").set_defaults(fn=cmd_path)
+    s = sub.add_parser("read", help="print BRAIN.md (or one section)"); s.add_argument("section", nargs="?"); s.set_defaults(fn=cmd_read)
+    sub.add_parser("status", help="line budget and item counts").set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("claim", help="claim a task (fails on overlap)")
+    s.add_argument("task"); s.add_argument("--files", nargs="*", help="paths/dirs you will touch")
+    s.add_argument("--agent"); s.add_argument("--branch"); s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_claim)
+    s = sub.add_parser("done", help="finish a claim, log to Recently Done"); s.add_argument("id"); s.add_argument("summary"); s.set_defaults(fn=cmd_done)
+    s = sub.add_parser("release", help="drop a claim without finishing"); s.add_argument("id"); s.add_argument("--reason"); s.set_defaults(fn=cmd_release)
+
+    s = sub.add_parser("msg", help="message another agent (or @all)")
+    s.add_argument("--to", required=True); s.add_argument("--from", dest="sender"); s.add_argument("text"); s.set_defaults(fn=cmd_msg)
+    s = sub.add_parser("inbox", help="messages addressed to you"); s.add_argument("--agent"); s.set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("ack", help="resolve a message (archived)"); s.add_argument("id"); s.add_argument("--reply"); s.set_defaults(fn=cmd_ack)
+
+    s = sub.add_parser("decide", help="record a decision"); s.add_argument("text"); s.add_argument("--supersedes"); s.set_defaults(fn=cmd_decide)
+    s = sub.add_parser("replace-section", help="rewrite a section from stdin")
+    s.add_argument("section"); s.add_argument("--archive-old", action="store_true"); s.set_defaults(fn=cmd_replace_section)
+
+    sub.add_parser("compact", help="mechanical compaction + budget check").set_defaults(fn=cmd_compact)
+    sub.add_parser("check", help="fail if over line budget").set_defaults(fn=cmd_check)
+
+    for name, fn in (("hook-session-start", cmd_hook_session_start), ("hook-stop", cmd_hook_stop),
+                     ("hook-precommit", cmd_hook_precommit)):
+        sub.add_parser(name).set_defaults(fn=fn)
+
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
