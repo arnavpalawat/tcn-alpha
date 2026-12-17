@@ -27,9 +27,11 @@ the other way: after a high (P=H) leg_dir = -1 (retracing down), after a low leg
 an anchor bar (outside bar), the order is unknowable: leg_dir = 0 and retracement_depth = NaN.
   retracement_depth = (H - min mid_low)/(H - L)   when leg_dir = -1
                     = (max mid_high - L)/(H - L)  when leg_dir = +1
-where the min/max is the running extreme from the bar that CONFIRMED the latest pivot (inclusive) to now.
-Reset at every confirmation. Never uses an unconfirmed pivot, and the extreme is a plain running extreme of
-bars already closed. Unclipped: > 1 means the leg went beyond the impulse origin. Floored at 0.
+where the min/max is the running extreme over the bars AFTER the latest pivot's PIVOT bar (exclusive) up to now
+(inclusive), i.e. the whole current leg, including the n bars between the pivot and its confirmation. On a new
+pivot the extremes are re-seeded from the last n+1 closed bars (a bounded buffer, all already closed, so still
+causal; the pivot is only ever used from its confirmation bar on) and then run forward. Reset at every
+confirmation. Unclipped: > 1 means the leg went beyond the impulse origin. Floored at 0.
 
 Features (all prefixed dr_; NaN whenever the range is invalid unless noted), at close t:
   dr_pd_pos              (close - L)/(H - L), unclipped (outside 0..1 when the range is broken)
@@ -46,6 +48,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from collections import deque
 from dataclasses import dataclass
 
 from tcn_alpha.smc.core import Bar, Detector, Event, StateUpdate, Step
@@ -82,8 +85,9 @@ class DealingRange(Detector):
         self._key: tuple[str, str] | None = None  # (high id, low id) of the open range event
         self._open_id: str | None = None
         self._change_idx: int | None = None
-        self._ext_hi = _NAN  # running extremes since the latest pivot's confirmation bar
+        self._ext_hi = _NAN  # running extremes over the bars after the latest pivot's pivot bar
         self._ext_lo = _NAN
+        self._recent: deque[tuple[int, float, float]] = deque(maxlen=self._n + 1)  # (idx, mid_h, mid_l), closed bars
 
     def _nan_features(self) -> dict:
         return {f: _NAN for f in FEATURES}
@@ -93,7 +97,8 @@ class DealingRange(Detector):
         ts, close = bar["ts_close"], bar["mid_c"]
         atr = self._atr.value  # ATR[t-1], read before this bar is fed
         sw = self._sw.update(bar)
-        new_pivot = False
+        self._recent.append((self._idx, bar["mid_h"], bar["mid_l"]))
+        anchor = -1  # latest anchor among pivots confirmed on this bar
         for e in sw.events:
             if e.attrs["scale"] != self.scale:
                 continue
@@ -102,9 +107,10 @@ class DealingRange(Detector):
                 self._hi = p
             else:
                 self._lo = p
-            new_pivot = True
-        if new_pivot:  # extremes restart at the confirmation bar (inclusive)
-            self._ext_hi, self._ext_lo = bar["mid_h"], bar["mid_l"]
+            anchor = max(anchor, p.anchor_idx)
+        if anchor >= 0:  # seed from the bars after the pivot bar (anchor, t]; anchor >= t - n, so the buffer covers it
+            leg = [(h, l) for i, h, l in self._recent if i > anchor]
+            self._ext_hi, self._ext_lo = max(h for h, _ in leg), min(l for _, l in leg)
         else:
             self._ext_hi = max(self._ext_hi, bar["mid_h"]) if self._ext_hi == self._ext_hi else _NAN
             self._ext_lo = min(self._ext_lo, bar["mid_l"]) if self._ext_lo == self._ext_lo else _NAN

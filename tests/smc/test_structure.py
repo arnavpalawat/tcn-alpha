@@ -33,6 +33,14 @@ def run(rows, n_int=2, n_ext=40, pad=0, **kw):
     return run_detector(MarketStructure("M5", n_int=n_int, n_ext=n_ext, **kw), b), b
 
 
+def kw(scale):
+    """Detector kwargs that make `scale` the live n=2 scale; the other scale is n=40 (never confirms a pivot here)."""
+    return {"n_int": 2, "n_ext": 40} if scale == "int" else {"n_int": 40, "n_ext": 2}
+
+
+SCALES = pytest.mark.parametrize("scale", ["int", "ext"])
+
+
 def evs(r, scale="int"):
     return [e for s in r.steps for e in s.events if e.attrs["scale"] == scale]
 
@@ -45,9 +53,12 @@ def row_of(b, ts):
 UP = [1.100, 1.110, 1.105, 1.118, 1.112, 1.125]
 
 
-def test_uptrend_bos_then_choch_flip_and_bear_bos():
-    r, b = run(zig(UP + [1.100]))
-    es = evs(r)
+@SCALES
+def test_uptrend_bos_then_choch_flip_and_bear_bos(scale):
+    r, b = run(zig(UP + [1.100]), **kw(scale))
+    es = evs(r, scale)
+    other = "ext" if scale == "int" else "int"
+    assert not evs(r, other) and set(r.features[f"struct_{other}_state"].to_list()) == {0}
     assert [(e.type, e.direction) for e in es] == [("bos", 1), ("bos", 1), ("choch", -1), ("bos", -1)]
     first, second, choch, bear_bos = es
     assert first.price == pytest.approx(1.1101) and first.attrs["state_before"] == 0 and first.attrs["first_break"]
@@ -62,8 +73,8 @@ def test_uptrend_bos_then_choch_flip_and_bear_bos():
         assert e.attrs["level_known_at"] == e.anchor_at.isoformat() and e.attrs["level_pivot_at"] < e.attrs["level_known_at"]
         assert e.attrs["broken_at"] == e.known_at.isoformat()
     f = r.features
-    assert f["struct_int_state"].to_list()[row_of(b, choch.known_at)] == -1
-    assert f["struct_int_state"].to_list()[row_of(b, choch.known_at) - 1] == 1
+    assert f[f"struct_{scale}_state"].to_list()[row_of(b, choch.known_at)] == -1
+    assert f[f"struct_{scale}_state"].to_list()[row_of(b, choch.known_at) - 1] == 1
 
 
 def test_each_level_broken_only_once_and_rebreak_hits_next_unbroken_level():
@@ -170,7 +181,7 @@ def mirror(rows):
 
 
 def prot_prices(rows, scale="int"):
-    det = MarketStructure("M5", n_int=2, n_ext=40)
+    det = MarketStructure("M5", **kw(scale))
     out = []
     for bar in bars(rows).iter_rows(named=True):
         det.update(bar)
@@ -179,30 +190,32 @@ def prot_prices(rows, scale="int"):
     return out, det
 
 
+@SCALES
 @pytest.mark.parametrize("flip", [False, True], ids=["bear_choch", "bull_choch_mirrored"])
-def test_failed_choch_fires_back_before_a_new_swing_confirms(flip):
+def test_failed_choch_fires_back_before_a_new_swing_confirms(flip, scale):
     sgn = -1 if flip else 1
     rows = zig(UP + [1.111]) + [(1.1262, 1.1100, 1.1260)]  # reclaims the top on the very next bar
     rows = mirror(rows) if flip else rows
-    r, b = run(rows)
-    es = evs(r)
+    r, b = run(rows, **kw(scale))
+    es = evs(r, scale)
     assert [(e.type, e.direction) for e in es[-2:]] == [("choch", -sgn), ("choch", sgn)]
     first, back = es[-2:]
     assert back.price == pytest.approx(1.1251 if not flip else 2.2 - 1.1251)  # the prior-trend extreme
     assert back.attrs["protected_is_extreme"] and not first.attrs["protected_is_extreme"]
     assert back.attrs["state_before"] == -sgn and back.attrs["state_after"] == sgn
-    assert r.features["struct_int_state"].to_list()[-2:] == [-sgn, sgn]
+    assert r.features[f"struct_{scale}_state"].to_list()[-2:] == [-sgn, sgn]
 
 
+@SCALES
 @pytest.mark.parametrize("flip", [False, True], ids=["bear", "bull_mirrored"])
-def test_extreme_protects_until_a_new_swing_confirms_then_normal_rule(flip):
+def test_extreme_protects_until_a_new_swing_confirms_then_normal_rule(flip, scale):
     # CHoCH at 1.111, lower high 1.116 (SH4), new low 1.100; top (SH3) is 1.1251
     rows = zig(UP + [1.111, 1.116, 1.100, 1.120])
     rows = mirror(rows) if flip else rows
     m = (lambda x: 2.2 - x) if flip else (lambda x: x)
-    prot, det = prot_prices(rows)
-    r, b = run(rows)
-    choch = [e for e in evs(r) if e.type == "choch"]
+    prot, det = prot_prices(rows, scale)
+    r, b = run(rows, **kw(scale))
+    choch = [e for e in evs(r, scale) if e.type == "choch"]
     i0 = choch[0].attrs["break_idx"]
     assert prot[i0] == pytest.approx(m(1.1251))  # extreme right after the CHoCH
     assert prot[i0 + 1] == pytest.approx(m(1.1251))  # still before any new low is confirmed
@@ -211,3 +224,75 @@ def test_extreme_protects_until_a_new_swing_confirms_then_normal_rule(flip):
     assert prot[j + 2] == pytest.approx(m(1.1161))
     assert (choch[1].type, choch[1].direction) == ("choch", -1 if flip else 1)
     assert choch[1].price == pytest.approx(m(1.1161)) and not choch[1].attrs["protected_is_extreme"]
+
+
+# ------------------------------------------------------------------ late-confirmed prior-trend extreme (d-aa6e)
+# UP's top SH3 (1.1251) confirms n bars after its pivot; the CHoCH below SL1 (1.1000 close) lands on the bar
+# between: at the CHoCH the latest confirmed high is still SH2 (1.1181).
+def late_top_rows(tail):
+    return zig(UP) + [(1.1005, 1.0995, 1.1000), (1.1010, 1.0990, 1.1000)] + tail
+
+
+@SCALES
+@pytest.mark.parametrize("flip", [False, True], ids=["bear", "bull_mirrored"])
+def test_late_confirmed_top_replaces_stale_extreme_and_failed_choch_still_fires(flip, scale):
+    m = (lambda x: 2.2 - x) if flip else (lambda x: x)
+    rally = [(1.1210, 1.0985, 1.1200)]  # (no new low confirms) closes above SH2 (1.1181), below the late-confirmed SH3 (1.1251)
+    rows = late_top_rows(rally)
+    rows = mirror(rows) if flip else rows
+    r, _ = run(rows, **kw(scale))
+    es = evs(r, scale)
+    assert [(e.type, e.direction) for e in es] == [("bos", -1 if flip else 1)] * 2 + [("choch", 1 if flip else -1)]
+    assert es[-1].attrs["break_idx"] == len(zig(UP))  # the CHoCH bar is before SH3 confirms
+    prot, _ = prot_prices(rows, scale)
+    assert prot[len(zig(UP))] == pytest.approx(m(1.1181))  # stale at the CHoCH bar (SH3 unconfirmed: causal)
+    assert prot[len(zig(UP)) + 1] == pytest.approx(m(1.1251))  # replaced from its confirmation bar on
+    assert prot[-1] == pytest.approx(m(1.1251))  # and the 1.1200 re-close is NOT a failed CHoCH
+    # a CLOSE beyond the true top is the failed CHoCH, anchored on SH3
+    back = [(1.1270, 1.1195, 1.1262)]
+    rows2 = mirror(late_top_rows(rally + back)) if flip else late_top_rows(rally + back)
+    r2, _ = run(rows2, **kw(scale))
+    last = evs(r2, scale)[-1]
+    assert (last.type, last.direction) == ("choch", -1 if flip else 1) and last.price == pytest.approx(m(1.1251))
+    assert last.attrs["protected_is_extreme"] and last.attrs["state_before"] == (1 if flip else -1)
+
+
+@SCALES
+def test_old_side_swing_pivoted_after_the_choch_does_not_replace_extreme(scale):
+    # after the CHoCH price drifts up (closes stay below SH3) on ever-lower lows (no new-side swing confirms, so
+    # `extreme` stays set); a wick-high pivot 1.128 > SH3 forms AFTER the CHoCH bar: new-trend structure, ignored.
+    n0 = len(zig(UP)) + 2
+    c = [1.101 + 0.001 * k for k in range(14)]
+    tail = [(x + W, 1.0980 - 1e-4 * k, x) for k, x in enumerate(c)]
+    tail[7] = (1.1280, tail[7][1], c[7])  # wick-high pivot; the bars around it have highs ~c + W
+    rows = late_top_rows(tail)
+    r, b = run(rows, **kw(scale))
+    sw = [e for s in run_detector(SwingPivots("M5", **kw(scale)), b).steps for e in s.events
+          if e.attrs["scale"] == scale and e.type == "swing_high" and e.price == pytest.approx(1.1280)]
+    assert len(sw) == 1 and sw[0].attrs["anchor_idx"] == n0 + 7 and not [
+        e for s in run_detector(SwingPivots("M5", **kw(scale)), b).steps for e in s.events
+        if e.attrs["scale"] == scale and e.type == "swing_low" and e.attrs["anchor_idx"] >= n0 - 1]
+    assert [e.type for e in evs(r, scale)] == ["bos", "bos", "choch"]
+    prot, _ = prot_prices(rows, scale)
+    assert prot[row_of(b, sw[0].known_at)] == pytest.approx(1.1251)
+    assert prot[-1] == pytest.approx(1.1251)
+
+
+@SCALES
+def test_new_side_swing_confirmed_on_failed_choch_bar_clears_extreme_first(scale):
+    # CHoCH at 1.111 (extreme SH3 1.1251), lower high SH4 1.1161, new low 1.100 confirmed on the bar whose close
+    # (1.120) is above SH4 but below the extreme. Swings register BEFORE the break test, so the extreme is already
+    # cleared and the normal rule (protected = SH4, the high that produced the new low) fires the CHoCH at SH4.
+    base = zig(UP + [1.111, 1.116, 1.100])
+    jump = (1.1210, 1.1005, 1.1200)
+    rows = base + [(1.1012, 1.1000, 1.1010), jump]
+    r, b = run(rows, **kw(scale))
+    last = evs(r, scale)[-1]
+    assert (last.type, last.direction) == ("choch", 1) and last.known_at == b["ts_close"][-1]
+    assert last.price == pytest.approx(1.1161) and not last.attrs["protected_is_extreme"]
+    lows = [e for s in run_detector(SwingPivots("M5", **kw(scale)), b).steps for e in s.events
+            if e.attrs["scale"] == scale and e.type == "swing_low" and e.price == pytest.approx(1.0999)]
+    assert lows and lows[0].known_at == b["ts_close"][-1]  # confirmed on the very bar of the jump close
+    # contrast: the same close one bar earlier (new low not yet confirmed) is still shielded by the extreme
+    r2, _ = run(base + [jump], **kw(scale))
+    assert evs(r2, scale)[-1].attrs["break_idx"] < len(base) and r2.features[f"struct_{scale}_state"][-1] == -1
