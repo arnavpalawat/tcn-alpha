@@ -17,8 +17,17 @@ Rules (per scale; mid prices, d-e3d1; CLOSE breaks only, d-0702)
 - BOS: state s != 0 and close beyond the LAST (most recently confirmed) unbroken swing in direction s.
 - CHoCH: state s != 0 and close beyond the protected swing: bull -> the swing low that produced the latest
   confirmed swing high (SwingPivots `prev_opposite_*` of that high); bear -> mirror. The state flips at once.
-  The protected swing is None (no CHoCH possible) if it was already broken, e.g. right after a flip until a new
-  swing confirms. If both a CHoCH and a BOS hold on one bar, CHoCH wins. One break event per scale per bar.
+  Normal protected swing: None (no CHoCH possible) if it was already broken. If both a CHoCH and a BOS hold on
+  one bar, CHoCH wins. One break event per scale per bar.
+  Prior-trend extreme (d-442d refinement): right after a CHoCH, the protected level is the extreme swing of the
+  prior trend = the latest confirmed swing of the OLD state's side on this scale at the CHoCH bar (after a
+  bearish CHoCH the latest confirmed swing high; mirrored for bullish). Justification: it is the only causal,
+  confirmed swing that marks the top/bottom the CHoCH just rejected, and in a bull leg the latest confirmed
+  high is the one the leg's last impulse was built from; a not-yet-confirmed higher extreme cannot be known.
+  It is protected even if a BOS already broke it (price re-closing beyond it is a failed CHoCH). A close beyond
+  it fires a CHoCH back and a new prior-trend extreme is set the same way. It stays protected until a fresh
+  swing of the NEW state's side is confirmed (after a bearish CHoCH, a new swing low confirmed after the
+  CHoCH bar, registered on the bar it confirms), then the normal rule applies again.
 - Each swing level is broken once: on every bar, every unbroken swing the close is beyond is marked broken
   (silently if it is not the event level), so distances to unbroken levels are always positive.
 - Wicks never change state. A wick beyond a level that closes back inside is a sweep (another package);
@@ -85,11 +94,14 @@ class _Scale:
     last_two: dict[int, deque] = field(default_factory=lambda: {1: deque(maxlen=2), -1: deque(maxlen=2)})
     bos_idx: int | None = None
     choch_idx: int | None = None
+    extreme: _Level | None = None  # prior-trend extreme protecting the new state until a fresh swing confirms
 
     def protected(self) -> _Level | None:
         """Bull: the low that produced the latest swing high. Bear: the high that produced the latest low."""
         if self.state == 0:
             return None
+        if self.extreme is not None:
+            return self.extreme
         top = self.latest.get(self.state)
         p = top.origin if top else None
         return p if p is not None and not p.broken else None
@@ -125,6 +137,8 @@ class MarketStructure(Detector):
         sc.latest[lv.kind] = lv
         sc.unbroken[lv.kind].append(lv)
         sc.last_two[lv.kind].append(lv.price)
+        if sc.extreme is not None and lv.kind == sc.state:
+            sc.extreme = None  # fresh swing on the new state's side: normal protected rule resumes
         h, l = sc.last_two[1], sc.last_two[-1]
         if len(h) == 2 and len(l) == 2:
             if h[1] > h[0] and l[1] > l[0]:
@@ -138,6 +152,7 @@ class MarketStructure(Detector):
         usable = atr is not None and atr > 0
         ref = {1: sc.last_unbroken(1), -1: sc.last_unbroken(-1)}
         prot = sc.protected()
+        was_extreme = prot is not None and prot is sc.extreme
         before = sc.state
 
         pick: tuple[str, int, _Level] | None = None
@@ -179,6 +194,7 @@ class MarketStructure(Detector):
                 sc.bos_idx = self._idx
             else:
                 sc.choch_idx = self._idx
+                sc.extreme = sc.latest.get(before)  # prior-trend extreme (latest confirmed swing of the old side)
             dflag = bool(disp["disp"])
             events.append(Event(
                 event_id=f"{self.name}:{self.tf}:{sc.name}:{typ}:{ts.isoformat()}", type=typ, direction=direction,
@@ -187,7 +203,7 @@ class MarketStructure(Detector):
                        "level_known_at": lvl.known_at.isoformat(), "level_pivot_idx": lvl.pivot_idx,
                        "level_origin_id": lvl.origin.event_id if lvl.origin else None,
                        "level_origin_price": lvl.origin.price if lvl.origin else None,
-                       "protected_id": prot.event_id if prot else None, "break_idx": self._idx,
+                       "protected_id": prot.event_id if prot else None, "protected_is_extreme": was_extreme, "break_idx": self._idx,
                        "broken_at": ts.isoformat(), "close": close,
                        "break_margin_atr": abs(close - lvl.price) / atr if usable else None,
                        "disp_score": None if math.isnan(disp["disp_score"]) else disp["disp_score"],
