@@ -88,3 +88,27 @@ def test_event_response_peaks_at_true_release_time():
     s5 = pl.DataFrame({"ts": times, "bid_c": mids, "ask_c": mids}).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
     r = news.event_response(s5, [t0, t0 + dt.timedelta(minutes=15)])
     assert r["ratio"][1] > 10 * r["ratio"][0]
+
+
+def _reaction_s5(t_react, quiet=0.00001, burst=0.0008):
+    t0 = t_react - dt.timedelta(minutes=45)
+    times, mids, m = [], [], 1.3
+    for i in range(12 * 90):
+        t = t0 + dt.timedelta(seconds=5 * i)
+        hot = t_react <= t < t_react + dt.timedelta(minutes=2)
+        m += (burst if hot else quiet) * (1 if i % 2 else -1)
+        times.append(t)
+        mids.append(m)
+    return pl.DataFrame({"ts": times, "bid_c": mids, "ask_c": mids}).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+
+
+def test_pick_time_chooses_reacting_candidate():
+    s5 = _reaction_s5(dt.datetime(2010, 3, 16, 18, 15, tzinfo=UTC))  # 14:15 EDT
+    t, ratios = news.pick_time(s5, "2010-03-16", ["14:00", "14:15"])
+    assert t == "14:15" and ratios["14:15"] > 5
+
+
+def test_pick_time_refuses_when_no_reaction():
+    s5 = _reaction_s5(dt.datetime(2010, 3, 16, 18, 15, tzinfo=UTC), burst=0.00001)
+    t, _ = news.pick_time(s5, "2010-03-16", ["14:00", "14:15"])
+    assert t is None

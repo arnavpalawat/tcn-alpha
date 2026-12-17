@@ -91,3 +91,19 @@ def event_response(s5: pl.DataFrame, ts: list, after_s: int = 120, before_s: int
         pre_rate = pre / before_s
         rows.append({"ts": t, "post": post, "pre": pre, "ratio": (post / after_s) / pre_rate if pre_rate else None})
     return pl.DataFrame(rows, schema={"ts": pl.Datetime("us", "UTC"), "post": pl.Float64, "pre": pl.Float64, "ratio": pl.Float64})
+
+
+def pick_time(s5: pl.DataFrame, date: str, candidates: list[str], tz: str = "America/New_York",
+              min_ratio: float = 5.0, dominance: float = 3.0) -> tuple[str | None, dict[str, float | None]]:
+    """Choose the release time among `candidates` (local HH:MM) from the market reaction.
+    Returns (time or None, ratio per candidate). None = ambiguous: never guess, ask a human."""
+    local = [dt.datetime.fromisoformat(f"{date}T{c}") for c in candidates]
+    ts = (pl.Series(local).dt.replace_time_zone(tz).dt.convert_time_zone("UTC").cast(pl.Datetime("us", "UTC")))
+    r = event_response(s5, ts.to_list())
+    ratios = dict(zip(candidates, r["ratio"].to_list()))
+    ranked = sorted(((v, k) for k, v in ratios.items() if v is not None), reverse=True)
+    if not ranked or ranked[0][0] < min_ratio:
+        return None, ratios
+    if len(ranked) > 1 and ranked[0][0] < dominance * max(ranked[1][0], 1e-12):
+        return None, ratios
+    return ranked[0][1], ratios
