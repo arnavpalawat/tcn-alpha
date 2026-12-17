@@ -556,9 +556,13 @@ def worktree_git_path(name: str) -> Path:
     return Path(git("rev-parse", "--path-format=absolute", "--git-path", name))
 
 
-def hook_cwd() -> None:
-    if os.environ.get("CLAUDE_PROJECT_DIR"):
-        os.chdir(os.environ["CLAUDE_PROJECT_DIR"])
+def hook_cwd(payload: dict) -> None:
+    # The session's *current* dir (an agent may have moved into its own worktree), falling back
+    # to the project root the session started in.
+    for d in (payload.get("cwd"), os.environ.get("CLAUDE_PROJECT_DIR")):
+        if d and Path(d).is_dir():
+            os.chdir(d)
+            return
 
 
 def size_problem(paths: list[str], lines: int) -> str | None:
@@ -587,7 +591,7 @@ def cmd_hook_stop(a):
         payload = {}
     if payload.get("stop_hook_active"):
         return  # already blocked once this turn; don't loop
-    hook_cwd()
+    hook_cwd(payload)
     d = find_brain_dir()
     if d is None or not (d / "BRAIN.md").exists():
         return

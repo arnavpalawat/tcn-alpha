@@ -312,6 +312,17 @@ class BrainTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("never work on main", r.stderr)
 
+    def test_stop_hook_uses_session_cwd_not_project_root(self):
+        wt = self.feature()
+        self.write(self.repo, "src/huge.py", 400)  # someone else's mess in the main checkout
+        r = self.brain("hook-stop", input=json.dumps({"cwd": str(wt)}), check=False,
+                       env={"CLAUDE_PROJECT_DIR": str(self.repo)})
+        self.assertEqual(r.returncode, 0)  # my worktree is clean
+        self.write(wt, "src/mine.py", 400)
+        r = self.brain("hook-stop", input=json.dumps({"cwd": str(wt)}), check=False,
+                       env={"CLAUDE_PROJECT_DIR": str(self.repo)})
+        self.assertEqual(r.returncode, 2)
+
     def test_precommit_blocks_when_brain_over_budget(self):
         wt = self.feature()
         self.brain("replace-section", "Snapshot", input="".join(f"- f{i}\n" for i in range(300)))
