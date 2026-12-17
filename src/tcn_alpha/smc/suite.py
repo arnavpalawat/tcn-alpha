@@ -68,20 +68,24 @@ class SuiteResult:
     seconds: dict[str, float]  # per-detector wall time
 
 
-def _join_features(frames: list[pl.DataFrame]) -> pl.DataFrame:
-    """Join per-detector feature frames on ts_close (all share the same bars, so this is an exact key join; no
-    event time other than ts_close is involved). A column name may repeat only if the values are identical
-    (MarketStructure embeds a Displacement and re-emits disp, disp_dir, disp_score, disp_move, spread_flag; this
-    is deliberate and structure.py stays as is); anything else is a collision."""
-    out = frames[0]
-    for f in frames[1:]:
-        dup = [c for c in f.columns if c in out.columns and c != TS]
+# Columns a detector may deliberately re-emit from another: {column: (owner, embedded_in)}. Values must be identical.
+EMBEDDED_FEATURES = {c: ("displacement", "structure") for c in ("disp", "disp_dir", "disp_score", "disp_move", "spread_flag")}
+
+
+def _join_features(frames: Sequence[tuple[str, pl.DataFrame]]) -> pl.DataFrame:
+    """Join per-detector feature frames [(detector, frame)] on ts_close (all share the same bars: an exact key join, no
+    event time involved). A column may appear in two detectors ONLY if declared in EMBEDDED_FEATURES for exactly that
+    pair, and then its values (dtype and NaN-position included) must be equal; any other duplicate is a collision."""
+    out, owner = frames[0][1], {c: frames[0][0] for c in frames[0][1].columns if c != TS}
+    for name, f in frames[1:]:
+        dup = [c for c in f.columns if c in owner]
         for c in dup:
-            j = out.select(TS, c).join(f.select(TS, c), on=TS, suffix="_r")
-            a, b = j[c], j[f"{c}_r"]
-            same = a.fill_nan(None).equals(b.fill_nan(None)) if a.dtype.is_float() else a.equals(b)
-            if not same:
+            if set(EMBEDDED_FEATURES.get(c, ())) != {owner[c], name}:
+                raise AssertionError(f"feature column {c!r} emitted by both {owner[c]!r} and {name!r} (not an allowed embedding)")
+            j = out.select(TS, c).join(f.select(TS, c), on=TS, suffix="_r").with_columns(pl.col(pl.Float32, pl.Float64).fill_nan(None))
+            if not j[c].equals(j[f"{c}_r"], check_dtypes=True):
                 raise AssertionError(f"feature column {c!r} emitted by two detectors with different values")
+        owner.update({c: name for c in f.columns if c != TS and c not in owner})
         out = out.join(f.drop(dup), on=TS, how="left", maintain_order="left")
     return out
 
@@ -95,7 +99,7 @@ def run_suite(bars: pl.DataFrame, tf: str, names: Sequence[str] | None = None) -
         secs[n] = time.perf_counter() - t
         evs.append(r.events.with_columns(detector=pl.lit(n)))
         ups.append(r.state_updates.with_columns(detector=pl.lit(n)))
-        feats.append(r.features)
+        feats.append((n, r.features))
     events, updates = pl.concat(evs), pl.concat(ups)
     assert events["event_id"].n_unique() == events.height, "event_id collision across detectors"
     return SuiteResult(events, updates, _join_features(feats), secs)
@@ -165,16 +169,20 @@ def nan_rates(features: pl.DataFrame) -> dict[str, float]:
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
-def t1_truncation(factory: Callable[..., Detector], bars: pl.DataFrame, k: int = 3, seed: int = 0) -> str | None:
-    """T1 on one detector via testing.check_t1 (k random cuts + first/last bar). Returns None or the failure text."""
+SPOT_EDGE_CUTS, SPOT_FORK_POINTS = 40, 200  # real-data runtime bounds (see testing.check_t1)
+
+
+def t1_truncation(factory: Callable[..., Detector], bars: pl.DataFrame, k: int = 50, seed: int = 0) -> str | None:
+    """T1 on one detector via testing.check_t1: determinism + k random and structural truncation cuts + the dense
+    fork look-ahead check on <= SPOT_FORK_POINTS bars. Returns None or the failure text."""
     try:
-        check_t1(factory, bars, n_trials=k, seed=seed)
+        check_t1(factory, bars, n_trials=k, seed=seed, max_edge_cuts=SPOT_EDGE_CUTS, max_fork_points=SPOT_FORK_POINTS)
     except AssertionError as e:
         return str(e)[:300]
     return None
 
 
-def t1_spot_check(bars: pl.DataFrame, tf: str, names: Sequence[str] | None = None, k: int = 3, seed: int = 0) -> dict[str, dict]:
+def t1_spot_check(bars: pl.DataFrame, tf: str, names: Sequence[str] | None = None, k: int = 50, seed: int = 0) -> dict[str, dict]:
     """Real-data T1 for each detector. Returns {name: {ok, seconds, error}}."""
     res = {}
     for n in names or DETECTORS:
@@ -258,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--end", required=True, help="UTC, exclusive")
     p.add_argument("--charts", type=int, default=12)
     p.add_argument("--out", type=Path)
-    p.add_argument("--t1-cuts", type=int, default=3, help="random truncation points for the real-data T1 spot-check (0 = skip)")
+    p.add_argument("--t1-cuts", type=int, default=50, help="random cuts (+ structural cuts + fork check) for the T1 spot-check (0 = skip)")
     p.add_argument("--detectors", nargs="*")
     p.add_argument("--source", choices=("bars", "candles"), default="bars", help="bars = on-disk bars; candles = S5 -> bars in memory")
     p.add_argument("--warmup-days", type=int, help="candles source: earlier days fed to the detectors (default 30; bars source: 0)")
@@ -287,7 +295,10 @@ def main(argv: list[str] | None = None) -> int:
     summary["charts"] = render_charts(res, bars, a.tf, out / "charts", a.charts) if a.charts else []
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=lambda o: None if isinstance(o, float) and math.isnan(o) else str(o)))
     print(out)
-    return 0
+    failed = {n: v["error"] for n, v in summary.get("t1_spot_check", {}).items() if not v["ok"]}
+    for n, err in failed.items():
+        print(f"T1 FAILED {n}: {err}", file=sys.stderr)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

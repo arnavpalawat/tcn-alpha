@@ -45,11 +45,23 @@ def test_feature_columns_unique_and_shared_columns_identical(res):
     assert res.features.select(solo.columns).equals(solo)  # structure's embedded disp_* columns did not change the values
 
 
-def test_feature_collision_with_different_values_is_refused():
-    a = pl.DataFrame({"ts_close": [1, 2], "x": [1.0, 2.0]})
-    assert suite._join_features([a, pl.DataFrame({"ts_close": [1, 2], "x": [1.0, 2.0], "y": [0, 1]})]).columns == ["ts_close", "x", "y"]
+def test_feature_collisions_need_a_declared_embedding_with_equal_values():
+    a = pl.DataFrame({"ts_close": [1, 2], "disp": [1.0, float("nan")], "x": [1.0, 2.0]})
+    ok = pl.DataFrame({"ts_close": [1, 2], "disp": [1.0, float("nan")], "y": [0, 1]})  # NaN positions equal
+    assert suite._join_features([("displacement", a), ("structure", ok)]).columns == ["ts_close", "disp", "x", "y"]
     with pytest.raises(AssertionError, match="different values"):
-        suite._join_features([a, pl.DataFrame({"ts_close": [1, 2], "x": [1.0, 3.0]})])
+        suite._join_features([("displacement", a), ("structure", ok.with_columns(disp=pl.Series([1.0, 3.0])))])
+    with pytest.raises(AssertionError, match="different values"):  # NaN vs a number
+        suite._join_features([("displacement", a), ("structure", ok.with_columns(disp=pl.Series([1.0, 0.0])))])
+    with pytest.raises(AssertionError, match="different values"):  # int vs float with equal numbers
+        suite._join_features([("displacement", a.with_columns(disp=pl.Series([1, 2]))), ("structure", ok.with_columns(disp=pl.Series([1.0, 2.0])))])
+    with pytest.raises(AssertionError, match="not an allowed embedding"):  # undeclared column, even if values are equal
+        suite._join_features([("displacement", a), ("structure", pl.DataFrame({"ts_close": [1, 2], "x": [1.0, 2.0]}))])
+    with pytest.raises(AssertionError, match="not an allowed embedding"):  # declared column, wrong pair
+        suite._join_features([("displacement", a), ("fvg", ok)])
+    with pytest.raises(AssertionError, match="not an allowed embedding"):  # third emitter of an embedded column
+        suite._join_features([("displacement", a), ("structure", ok), ("fvg", ok.drop("y"))])
+    assert set(suite.EMBEDDED_FEATURES) == {"disp", "disp_dir", "disp_score", "disp_move", "spread_flag"}
 
 
 def test_t4_over_all_events_and_catches_violation(res):
@@ -82,6 +94,17 @@ def test_t1_truncation_catches_leaky_and_passes_causal():
     assert suite.t1_truncation(lambda: DETECTORS["swings"]("M5"), BARS, k=4) is None
     out = suite.t1_spot_check(BARS.head(300), "M5", ["fvg", "sweep"], k=2)
     assert set(out) == {"fvg", "sweep"} and all(v["ok"] for v in out.values())
+
+
+def test_cli_exits_nonzero_when_a_t1_spot_check_fails(tmp_path, monkeypatch, capsys):
+    _write_bars(tmp_path)
+    monkeypatch.setitem(DETECTORS, "leaky", lambda tf: Leaky(BARS))  # holds the full series: only the fork/truncation check can see it
+    args = ["--tf", "M5", "--start", "2010-03-02", "--end", "2010-03-06", "--charts", "0", "--t1-cuts", "2", "--detectors", "leaky"]
+    assert suite.main([*args, "--out", str(tmp_path / "bad")]) == 1
+    assert "T1 FAILED leaky" in capsys.readouterr().err
+    s = json.loads((tmp_path / "bad" / "summary.json").read_text())
+    assert s["t1_spot_check"]["leaky"]["ok"] is False
+    assert suite.main([*args[:-1], "swings", "--out", str(tmp_path / "good")]) == 0
 
 
 def test_rates_and_nan_tables(res):
