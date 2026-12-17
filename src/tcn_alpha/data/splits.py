@@ -155,6 +155,10 @@ def guard(
 
     `data` is a polars DataFrame (checked over `time_cols`; the max of every column and the min
     of the first are used) or a (start, end) tuple of tz-aware datetimes (closed range).
+
+    Purpose ranges: development must lie inside [dev_start, dev_end), validation inside
+    [val_start, val_end) (a token does not widen either); pretrain/evaluation only avoid the sealed
+    range; holdout must touch it and needs the token.
     """
     check_instrument(instrument, purpose)
     if isinstance(data, pl.DataFrame):
@@ -166,6 +170,13 @@ def guard(
         start, end = data
     if start.tzinfo is None or end.tzinfo is None:
         raise HoldoutViolation("range bounds must be timezone-aware (UTC)")
+    if purpose in ("development", "validation"):
+        lo, hi = (split.dev_start, split.dev_end) if purpose == "development" else (split.val_start, split.val_end)
+        if start < lo or end >= hi:  # closed [start, end] must sit inside the half-open [lo, hi)
+            raise HoldoutViolation(
+                f"range {start.isoformat()}..{end.isoformat()} is outside the {purpose} split "
+                f"[{lo.isoformat()}, {hi.isoformat()}); use the purpose that owns those dates"
+            )
     if split.overlaps_sealed(start, end):
         if token is None or token.config != split:
             raise HoldoutViolation(
@@ -176,6 +187,15 @@ def guard(
     elif purpose == "holdout":
         raise HoldoutViolation("purpose 'holdout' must request sealed dates")
     return data
+
+
+def _file_year(t: dt.datetime) -> int:
+    """Year file that holds a bar closing at t (files hold [Y-01-01, (Y+1)-01-01), bars.build_year)."""
+    return t.year
+
+
+def _read_year(path: Path) -> pl.DataFrame:
+    return pl.read_parquet(path)
 
 
 def load_bars(
@@ -191,16 +211,21 @@ def load_bars(
 ) -> pl.DataFrame:
     """Guarded bars loader: rows with start <= ts_close < end (end=None -> up to the sealed boundary
     unless a token is held). The guard runs on the REQUEST before any file is opened, and again on
-    the result."""
+    the result.
+
+    File rule (bars.build_year): year file Y holds bars with Y-01-01 <= ts_close < (Y+1)-01-01, so the
+    files opened are exactly start.year .. (end - 1us).year. A window ending at a sealed boundary never
+    opens a file containing sealed rows."""
     root = root or config.data_dir()
     if end is None:
         end = split.sealed_start if token is None else (split.sealed_end or _utc(2100, 1, 1))
-    guard((start, end - dt.timedelta(microseconds=1)), purpose, instrument=instrument, token=token, split=split)
+    one_us = dt.timedelta(microseconds=1)
+    guard((start, end - one_us), purpose, instrument=instrument, token=token, split=split)
     frames = []
-    for year in range(start.year, end.year + 1):
+    for year in range(_file_year(start), _file_year(end - one_us) + 1):
         p = bars.bars_path(root, instrument, tf, year)
         if p.exists():
-            frames.append(pl.read_parquet(p))
+            frames.append(_read_year(p))
     if not frames:
         return pl.DataFrame(schema={"ts_close": pl.Datetime("us", "UTC")})
     df = pl.concat(frames).filter((pl.col("ts_close") >= start) & (pl.col("ts_close") < end)).sort("ts_close")

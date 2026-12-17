@@ -250,7 +250,7 @@ def test_matches_reference_edge_cases_ties_and_empty():
 
 
 def test_scales_to_many_events_and_folds():
-    n = 200_000
+    n = 100_000  # ~347 days from T0: stays inside the development range of S
     t0 = [T0 + dt.timedelta(minutes=5 * i) for i in range(n)]
     e = pl.DataFrame({"t0": t0, "t1": [t + dt.timedelta(hours=3) for t in t0]})
     span = dt.timedelta(minutes=5 * n) / 50
