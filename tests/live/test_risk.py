@@ -126,3 +126,17 @@ def test_non_positive_edge_blocks_with_reason():
     m = risk.RiskManager(equity=10_000, closed_R=[-1.0] * 20 + [1.0] * 15)
     d = gate(m)
     assert not d.allowed and "non_positive_edge_estimate" in d.reasons
+
+
+def test_news_blackout_blocks_entries_using_news_features():
+    import polars as pl
+
+    from tcn_alpha.data import news
+
+    ev = pl.DataFrame({"ts": [dt.datetime(2026, 12, 4, 13, 30, tzinfo=UTC)], "event": ["NFP"], "scheduled": [True]}).with_columns(
+        pl.col("ts").cast(pl.Datetime("us", "UTC")))
+    m = risk.RiskManager(equity=10_000)
+    for t, blocked in ((dt.datetime(2026, 12, 4, 13, 20, tzinfo=UTC), True), (dt.datetime(2026, 12, 4, 12, 0, tzinfo=UTC), False)):
+        flag = news.features(pl.Series([t]).cast(pl.Datetime("us", "UTC")), ev)["in_blackout"].item()
+        d = m.check_entry("EUR_USD", 1.1, 1.098, t, {}, in_news_blackout=flag)
+        assert d.allowed is not blocked

@@ -15,6 +15,8 @@ Kill rules (Q4):
 - exposure: at most 1 open position per instrument, 2 in total; never an entry while that instrument has one
   (US account: FIFO + no hedging, d-d6ed).
 - feed health not ok (live/feed.FeedHealth) -> no new entries while unhealthy.
+- news blackout (data/news.features(...)["in_blackout"] for the decision time) -> no new entries. Window sizes
+  are news.features placeholders until calibrated from the spread profile.
 - divergence, after >= 30 live trades: mean R below the backtest's 5th percentile for that sample size, or
   average adverse slippage > 2x the backtest assumption -> KILLED.
 """
@@ -193,7 +195,7 @@ class RiskManager:
 
     # ------------------------------------------------------------------ the gate
     def check_entry(self, instrument: str, entry: float, stop: float, now: dt.datetime,
-                    open_by_instrument: Mapping[str, int], health=None) -> Decision:
+                    open_by_instrument: Mapping[str, int], health=None, in_news_blackout: bool = False) -> Decision:
         reasons = []
         if self.killed:
             reasons.append(f"killed: {self.killed}")
@@ -203,6 +205,8 @@ class RiskManager:
             reasons.append(f"exposure: {instrument} already has an open position (FIFO/no hedging)")
         if sum(open_by_instrument.values()) >= self.cfg.max_total:
             reasons.append(f"exposure: {self.cfg.max_total} positions open")
+        if in_news_blackout:
+            reasons.append("news_blackout")
         if health is not None and not health.ok:
             reasons.append("feed: " + ",".join(health.reasons))
         sizing = risk_fraction(self.closed_R, self.cfg)
