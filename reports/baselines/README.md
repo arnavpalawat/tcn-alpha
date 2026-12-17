@@ -35,6 +35,7 @@ context-edge market).
 - A placebo zone that is never tapped yields no trade, so placebo n per draw is below real n; the per-draw
   distribution is over those subsets and the SPA pairs only candidates with a placebo.
 - The engine fills a time exit at the next bar open, the label at the bar close; they differ by the
-  open/close gap (weekend gaps), hence `--time-tol-R`.
+  open/close gap (weekend gaps), hence `--time-tol-R`. Awaiting `fix/label-time-exit`, after which the default tolerance is 1e-6 for time
+  exits too (the CLI default already is).
 - Trial count: each arm of each `run_baselines` call is one trial (`p2_5/rule_only`, `p2_5/random_entry`,
   `p2_5/placebo_zone`) with the full config, the generator's `SetupParams`, per-trade R and the fold ids.

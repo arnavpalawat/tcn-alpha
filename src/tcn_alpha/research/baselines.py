@@ -654,7 +654,8 @@ def build_parser():
     p.add_argument("--setup-params", type=Path, help="JSON of SetupParams.as_dict(), stored in every trial")
     p.add_argument("--log-path", type=Path, help="trial log (default: the project log)")
     p.add_argument("--no-engine", action="store_true", help="skip the label-vs-engine replay (slow on real data)")
-    p.add_argument("--time-tol-R", type=float, default=0.1, help="time-exit R tolerance (weekend gaps)")
+    p.add_argument("--time-tol-R", type=float, default=1e-6,
+                   help="time-exit R tolerance; needs labels that exit at the next open (fix/label-time-exit)")
     p.add_argument("--out", type=Path, default=Path("reports/baselines/report.md"))
     return p
 

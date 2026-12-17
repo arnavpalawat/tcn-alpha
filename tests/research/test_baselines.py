@@ -320,3 +320,12 @@ def test_session_gate_features_come_from_the_sessions_detector():
     f = bl.session_gate_features(bars.with_columns(mids), "M5")  # real bars carry mid_* columns
     assert f.height == bars.height and set(f["sess_in_rollover"].unique()) == {0, 1}
 
+
+@pytest.mark.xfail(reason="awaiting fix/label-time-exit", strict=False)
+def test_time_exit_matches_engine_across_an_open_close_gap():
+    mids = [1.1000] * 4 + [1.1003] * 4  # bar 4 opens 3 pips above bar 3's close
+    a = np.array(mids)
+    bars = to_bars(a, a, a, a, dt.datetime(2015, 3, 2, 8, 0, tzinfo=UTC))
+    cfg = bl.BaselineConfig(horizon=3)
+    lab = bl.label_set(frame([cand(bars, 0, "g", sl=-20, tp=40)]), bars, None, cfg, FixedCosts())
+    assert bl.check_label_engine(lab, bars, None, cfg, FixedCosts()).ok  # default tolerance 1e-6
