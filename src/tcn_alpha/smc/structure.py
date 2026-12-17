@@ -28,6 +28,13 @@ Rules (per scale; mid prices, d-e3d1; CLOSE breaks only, d-0702)
   it fires a CHoCH back and a new prior-trend extreme is set the same way. It stays protected until a fresh
   swing of the NEW state's side is confirmed (after a bearish CHoCH, a new swing low confirmed after the
   CHoCH bar, registered on the bar it confirms), then the normal rule applies again.
+  Late-confirmed extreme (confirmation lag n): while `extreme` is set, a swing of the OLD state's side that is
+  registered with its PIVOT bar at or before the CHoCH bar and is MORE extreme than the current `extreme`
+  (higher high after a bearish CHoCH, lower low after a bullish one) replaces it, from its confirmation bar on.
+  This is the true top/bottom the CHoCH rejected, merely confirmed n bars late; only confirmed swings are used,
+  so it stays causal. Old-side swings whose pivot is AFTER the CHoCH bar are new-trend structure and are ignored
+  here. Order on a bar: swings register first, so a fresh new-side swing confirmed on the very bar of a
+  failed-CHoCH close clears `extreme` before the break test (the normal protected rule then judges that close).
 - Each swing level is broken once: on every bar, every unbroken swing the close is beyond is marked broken
   (silently if it is not the event level), so distances to unbroken levels are always positive.
 - Wicks never change state. A wick beyond a level that closes back inside is a sweep (another package);
@@ -137,8 +144,12 @@ class MarketStructure(Detector):
         sc.latest[lv.kind] = lv
         sc.unbroken[lv.kind].append(lv)
         sc.last_two[lv.kind].append(lv.price)
-        if sc.extreme is not None and lv.kind == sc.state:
-            sc.extreme = None  # fresh swing on the new state's side: normal protected rule resumes
+        if sc.extreme is not None:
+            if lv.kind == sc.state:
+                sc.extreme = None  # fresh swing on the new state's side: normal protected rule resumes
+            elif (sc.choch_idx is not None and lv.pivot_idx <= sc.choch_idx
+                  and (lv.price - sc.extreme.price) * lv.kind > 0):
+                sc.extreme = lv  # the true top/bottom confirmed late (lag n): pivot at/before the CHoCH, more extreme
         h, l = sc.last_two[1], sc.last_two[-1]
         if len(h) == 2 and len(l) == 2:
             if h[1] > h[0] and l[1] > l[0]:
