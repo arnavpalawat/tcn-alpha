@@ -446,7 +446,19 @@ def cmd_decide(a):
                 raise BrainError(f"no decision {a.supersedes}")
             archived.append(f"[superseded] {old}")
         did = new_id("d", doc)
-        doc.add("Decisions", f"- [{did}] {now():%Y-%m-%d}{SEP}{clean(a.text)}")
+        text = f"{a.key}: {clean(a.text)}" if a.key else clean(a.text)
+        doc.add("Decisions", f"- [{did}] {now():%Y-%m-%d}{SEP}{text}")
+        if a.key:  # a roadmap decision key: settling it may unlock work packages
+            rm = load_roadmap(required=False)
+            if rm and a.key not in rm["decisions"]:
+                raise BrainError(f"unknown decision key {a.key}; known: {', '.join(rm['decisions'])}")
+            d = brain_dir()
+            st = load_state(d)
+            before = unlocked(rm, st) if rm else set()
+            st["decisions"][a.key] = {"id": did, "at": stamp()}
+            save_state(d, st)
+            if rm:
+                announce_unlocks(doc, rm, st, before, f"decision {a.key} settled ({did})", "")
     print(did)
 
 
@@ -616,6 +628,25 @@ def unlocked(rm: dict, st: dict) -> set[str]:
     return {i for i in rm["wps"] if wp_status(rm, st, i)[0] in ("ready", "awaiting-user")}
 
 
+def announce_unlocks(doc: Doc, rm: dict, st: dict, before: set[str], cause: str, note: str) -> None:
+    """The handoff: tell everyone what just became startable, carrying the finisher's note."""
+    new = sorted(unlocked(rm, st) - before)
+    work = [i for i in new if rm["wps"][i]["kind"] != "gate"]
+    gates = [i for i in new if rm["wps"][i]["kind"] == "gate"]
+    if not new:
+        return
+    parts = [f"HANDOFF {cause}"]
+    if work:
+        parts.append("now ready: " + ", ".join(f"{i} ({rm['wps'][i]['lane']})" for i in work))
+    if gates:
+        parts.append("needs USER approval: " + ", ".join(gates))
+    if note:
+        parts.append(f"note: {note}")
+    mid = new_id("m", doc)
+    doc.add("Messages", SEP.join([f"- [{mid}] {stamp()}", f"@roadmap → @all", clean(" — ".join(parts))]))
+    print(f"brain: {' — '.join(parts)}", file=sys.stderr)
+
+
 def _wp(rm: dict, wid: str) -> dict:
     if wid not in rm["wps"]:
         raise BrainError(f"unknown WP {wid}")
@@ -662,6 +693,101 @@ def cmd_wp_waves(a):
     rm = load_roadmap(); st = load_state(brain_dir())
     for n, ws in enumerate(waves(rm)):
         print(f"wave {n:2}: " + "  ".join(f"{i}{'✓' if wp_status(rm, st, i)[0] == 'done' else ''}" for i in ws))
+
+
+def cmd_wp_start(a):
+    rm = load_roadmap()
+    w = _wp(rm, a.id)
+    if w["kind"] == "gate":
+        raise BrainError(f"{a.id} is a gate: only the user approves it (scripts/brain wp approve)")
+    agent = a.agent or os.environ.get("BRAIN_AGENT")
+    if not agent:
+        raise BrainError("--agent (or BRAIN_AGENT) is required for wp start")
+    d = brain_dir()
+    with transaction(f"wp start {a.id}") as (doc, _):
+        st = load_state(d)
+        status, blockers = wp_status(rm, st, a.id)
+        if status != "ready" and not a.force:
+            raise BrainError(f"{a.id} is {status}" + (f" (waits on {', '.join(blockers)})" if blockers else "")
+                             + ". Pass --force --reason '...' only if the user allowed starting early.")
+        if a.force and status != "ready" and not a.reason:
+            raise BrainError("--force needs --reason")
+        if a.adopt:
+            if not any(a.adopt in l for l in doc.items("Active Work")):
+                raise BrainError(f"no active claim {a.adopt}")
+            cid, branch, path = a.adopt, claim_fields(next(
+                l for l in doc.items("Active Work") if a.adopt in l))["branch"], None
+        else:
+            if a.here:
+                branch, path = current_branch(), None
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "-", a.id.lower()).strip("-")
+                branch = a.branch or f"wp/{slug}"
+                path = main_root() / ".worktrees" / slug
+            files = [norm(x) for x in w["paths"]]
+            cid = add_claim(doc, f"{a.id}: {w['title']}", files, agent, branch, False)
+            if path is not None:
+                git("worktree", "add", "-q", str(path), "-b", branch, a.base)
+        st["wps"][a.id] = {"status": "active", "agent": agent, "branch": branch, "claim": cid,
+                           "since": stamp(), **({"forced": clean(a.reason)} if a.force and status != "ready" else {})}
+        save_state(d, st)
+    print(f"brain: {a.id} started by @{agent} on {branch} (claim {cid})"
+          + (f"\n  cd {path}" if path else ""), file=sys.stderr)
+    print(path or branch)
+
+
+def cmd_wp_done(a):
+    rm = load_roadmap(); _wp(rm, a.id)
+    d = brain_dir()
+    with transaction(f"wp review {a.id}") as (doc, _):
+        st = load_state(d)
+        rec = st["wps"].get(a.id)
+        if not rec or rec.get("status") != "active":
+            raise BrainError(f"{a.id} is not active")
+        sha = git("rev-parse", "--short", rec["branch"])
+        rec.update(status="review", sha=sha, note=clean(a.note), review_at=stamp())
+        save_state(d, st)
+        mid = new_id("m", doc)
+        doc.add("Messages", SEP.join([f"- [{mid}] {stamp()}", f"@{rec['agent']} → @{INTEGRATOR}",
+                                      clean(f"MERGE REQUEST {a.id}: {rec['branch']} @ {sha} — {a.note}")]))
+    print(f"brain: {a.id} in review; @{INTEGRATOR} asked to merge {rec['branch']} @ {sha}", file=sys.stderr)
+
+
+def cmd_wp_merged(a):
+    rm = load_roadmap(); _wp(rm, a.id)
+    d = brain_dir()
+    with transaction(f"wp merged {a.id}") as (doc, archived):
+        st = load_state(d)
+        rec = st["wps"].get(a.id)
+        if not rec or rec.get("status") != "review":
+            raise BrainError(f"{a.id} is not in review (run `wp done` first)")
+        if not git_ok("merge-base", "--is-ancestor", rec["sha"], "main"):
+            raise BrainError(f"{rec['sha']} is not on main yet; merge {rec['branch']} first")
+        before = unlocked(rm, st)
+        rec.update(status="done", merged_at=stamp())
+        save_state(d, st)
+        claim = doc.remove("Active Work", rec["claim"])
+        if claim:
+            xid = new_id("x", doc)
+            doc.add("Recently Done", SEP.join([f"- [{xid}] {stamp()}", f"@{rec['agent']}", rec["branch"],
+                                               clean(f"{a.id} merged @ {rec['sha']}: {rec['note']}")]))
+        announce_unlocks(doc, rm, st, before, f"{a.id} merged @ {rec['sha']}", rec["note"])
+
+
+def cmd_wp_approve(a):
+    rm = load_roadmap(); w = _wp(rm, a.id)
+    if w["kind"] != "gate":
+        raise BrainError(f"{a.id} is not a gate")
+    d = brain_dir()
+    with transaction(f"wp approve {a.id}") as (doc, _):
+        st = load_state(d)
+        status, blockers = wp_status(rm, st, a.id)
+        if status != "awaiting-user":
+            raise BrainError(f"{a.id} is {status}" + (f" (waits on {', '.join(blockers)})" if blockers else ""))
+        before = unlocked(rm, st)
+        st["wps"][a.id] = {"status": "done", "approved": clean(a.note), "at": stamp()}
+        save_state(d, st)
+        announce_unlocks(doc, rm, st, before, f"gate {a.id} approved by user", clean(a.note))
 
 
 def roadmap_summary() -> list[str]:
@@ -910,7 +1036,8 @@ def main(argv=None):
     s = sub.add_parser("inbox", help="messages addressed to you"); s.add_argument("--agent"); s.set_defaults(fn=cmd_inbox)
     s = sub.add_parser("ack", help="resolve a message (archived)"); s.add_argument("id"); s.add_argument("--reply"); s.set_defaults(fn=cmd_ack)
 
-    s = sub.add_parser("decide", help="record a decision"); s.add_argument("text"); s.add_argument("--supersedes"); s.set_defaults(fn=cmd_decide)
+    s = sub.add_parser("decide", help="record a decision"); s.add_argument("text"); s.add_argument("--supersedes")
+    s.add_argument("--key", help="roadmap decision key this settles (e.g. D3, Q2)"); s.set_defaults(fn=cmd_decide)
     s = sub.add_parser("replace-section", help="rewrite a section from stdin")
     s.add_argument("section"); s.add_argument("--archive-old", action="store_true"); s.set_defaults(fn=cmd_replace_section)
 
@@ -918,6 +1045,13 @@ def main(argv=None):
     s = wp.add_parser("list", help="all WPs with live status"); s.add_argument("--phase", type=int); s.add_argument("--ready", action="store_true"); s.set_defaults(fn=cmd_wp_list)
     s = wp.add_parser("show", help="one WP + handoff notes from its deps"); s.add_argument("id"); s.set_defaults(fn=cmd_wp_show)
     wp.add_parser("waves", help="concurrency waves from the dependency graph").set_defaults(fn=cmd_wp_waves)
+    s = wp.add_parser("start", help="claim a ready WP (+ worktree on wp/<id>)")
+    s.add_argument("id"); s.add_argument("--agent"); s.add_argument("--here", action="store_true", help="use current branch, no new worktree")
+    s.add_argument("--branch"); s.add_argument("--base", default="main"); s.add_argument("--adopt", help="link an existing claim id instead")
+    s.add_argument("--force", action="store_true"); s.add_argument("--reason"); s.set_defaults(fn=cmd_wp_start)
+    s = wp.add_parser("done", help="finish: handoff note + merge request to integrator"); s.add_argument("id"); s.add_argument("note"); s.set_defaults(fn=cmd_wp_done)
+    s = wp.add_parser("merged", help="integrator: verify on main, close, broadcast unlocks"); s.add_argument("id"); s.set_defaults(fn=cmd_wp_merged)
+    s = wp.add_parser("approve", help="USER-only: approve a gate"); s.add_argument("id"); s.add_argument("--note", required=True); s.set_defaults(fn=cmd_wp_approve)
 
     sub.add_parser("compact", help="mechanical compaction + budget check").set_defaults(fn=cmd_compact)
     sub.add_parser("check", help="fail if over line budget").set_defaults(fn=cmd_check)
