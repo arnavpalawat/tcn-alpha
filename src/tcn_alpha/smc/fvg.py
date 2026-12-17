@@ -5,26 +5,28 @@ Geometry (MID prices, decision d-e3d1), evaluated at the close of candle 3 (bar 
   bear FVG  mid_h[t] < mid_l[t-2]   zone [mid_h[t],   mid_l[t-2]]
   known_at = ts_close[t]. anchor_at = ts_close[t-1], the MIDDLE candle (the impulse that created the
   imbalance). It is informational only (spec §1): features and joins use known_at.
-  Size filter: height >= k*ATR[t] and height >= q*median_spread. ATR[t] includes bar t (spec D8 writes
-  ATR[t]); the comparison carries a 1e-9 relative tolerance so exact multiples survive float noise.
+  Size filter: height >= k*ATR[t-1] and height >= q*median_spread. ATR[t-1] is read BEFORE bar t is fed, like
+  every other detector (spec §1 own-event rule; USER DECISION #4 supersedes spec §4 D8's "ATR[t]"). The
+  comparison carries a 1e-9 relative tolerance so exact multiples survive float noise.
   FOLLOW-UP: spec wants the median spread BY TIME OF DAY; that profile does not exist yet, so this uses
   a causal rolling median of `spread_col` over the last `spread_window` bars INCLUDING bar t.
 
-Fill state (bars strictly after known_at only), measured on the EXECUTABLE side (d-e3d1, spec §7):
-  bull gap: price falls into it, a buyer's limit fills on the ASK  -> ask_l (wick) and ask_c (close)
-  bear gap: price rises into it, a seller's limit fills on the BID -> bid_h (wick) and bid_c (close)
+Fill state (bars strictly after known_at only); touches/fills use the EXECUTABLE side (d-e3d1, spec §7):
+  bull gap: price falls into it, a buyer's limit fills on the ASK  -> ask_l (wick)
+  bear gap: price rises into it, a seller's limit fills on the BID -> bid_h (wick)
   touched_at  (+penetration)  wick enters the zone (bull ask_l <= top; bear bid_h >= bottom)    [d-0702]
   half_at     wick reaches CE, the 50% midpoint
   filled_at   wick reaches the far edge (bull ask_l <= bottom; bear bid_h >= top)
-  invalidated_at  CLOSE through the far edge (bull ask_c < bottom; bear bid_c > top)             [d-0702]
-  ended_at    = first of filled_at / invalidated_at; the gap is then no longer tracked.
-  wick_broken_at  extra wick-break variant: wick STRICTLY beyond the far edge.
-Because a close through the far edge implies the wick went there too, invalidation can only be recorded
-on the same bar as the fill (tracking stops at ended_at). Mid prices are never used for fill state.
-penetration = clip((entry edge - executable extreme) / height, 0, 1), max over the bar.
-
+  invalidated_at  MID close through the far edge (bull mid_c < bottom; bear mid_c > top), like order blocks
+                  (USER DECISION #7). It is decided on the mid close, NOT the bid/ask close.
+  wick_broken_at  extra wick-break variant: executable wick STRICTLY beyond the far edge.
+  Each of touched_at/half_at/filled_at/wick_broken_at is recorded once (first bar).
+A wick fill does NOT end tracking (USER DECISION #5): the gap stays tracked until the first mid close through
+the far edge, so invalidated_at is actually recorded. ended_at = invalidated_at, or the cap's untracked_at.
+"Active" (fvg_active_* and the nearest-gap features) = tracked = not invalidated and not untracked, so a
+wick-filled gap stays active until it is closed through; this matches order blocks (active = not invalidated).
 No merging: every gap is its own event and nothing about an emitted gap changes except via StateUpdate.
-Gaps are untracked (oldest first, `untracked_at` update) when more than `max_active` are live.
+Gaps are untracked (oldest first, `{untracked_at, ended_at}` update) when more than `max_active` are live.
 """
 
 from __future__ import annotations
@@ -52,6 +54,8 @@ class _Gap:
     born_idx: int
     touched: bool = False
     half: bool = False
+    filled: bool = False
+    wick_broken: bool = False
     max_pen: float = 0.0  # running max of the clipped penetration fraction
 
     @property
@@ -108,14 +112,14 @@ class FVG(Detector):
             del self._sorted[bisect.bisect_left(self._sorted, old)]
 
     def _fill(self, g: _Gap, bar: Bar, ts) -> tuple[dict, bool]:
-        """Advance gap g with this (post-known_at) bar. Returns (changes, ended)."""
+        """Advance gap g with this (post-known_at) bar. Returns (changes, ended); ended only on a mid close through."""
         if g.direction > 0:  # bull: buyer limit, ASK side, price falls into [bottom, top]
             reach = bar["ask_l"]
             pen_raw = g.top - reach
             full = reach <= g.bottom
             half = reach <= g.bottom + 0.5 * g.height
             entered = reach <= g.top
-            inval = bar["ask_c"] < g.bottom
+            inval = bar["mid_c"] < g.bottom
             wick_broke = reach < g.bottom
         else:  # bear: seller limit, BID side, price rises into [bottom, top]
             reach = bar["bid_h"]
@@ -123,7 +127,7 @@ class FVG(Detector):
             full = reach >= g.top
             half = reach >= g.bottom + 0.5 * g.height
             entered = reach >= g.bottom
-            inval = bar["bid_c"] > g.top
+            inval = bar["mid_c"] > g.top
             wick_broke = reach > g.top
         g.max_pen = max(g.max_pen, min(1.0, max(0.0, pen_raw / g.height)))
         ch: dict = {}
@@ -134,16 +138,15 @@ class FVG(Detector):
         if half and not g.half:
             g.half = True
             ch["half_at"] = ts
-        if full:
+        if full and not g.filled:
+            g.filled = True
             ch["filled_at"] = ts
-        if inval:
-            ch["invalidated_at"] = ts
-        if wick_broke:
+        if wick_broke and not g.wick_broken:
+            g.wick_broken = True
             ch["wick_broken_at"] = ts
-        ended = full or inval
-        if ended:
-            ch["ended_at"] = ts
-        return ch, ended
+        if inval:
+            ch["invalidated_at"] = ch["ended_at"] = ts
+        return ch, inval
 
     def _step(self, bar: Bar) -> Step:
         self._i += 1
@@ -161,9 +164,9 @@ class FVG(Detector):
                 still.append(g)
         self._active = still
 
-        # 2) indicators at t
-        self._atr.update(h, l, c)
+        # 2) indicators: ATR[t-1] is read BEFORE bar t is fed
         atr = self._atr.value
+        self._atr.update(h, l, c)
         self._push_spread(bar[self.spread_col])
         spread_med = self._median_spread()
 
@@ -196,7 +199,7 @@ class FVG(Detector):
         # 4) bound the registry: stop tracking the oldest gaps
         while len(self._active) > self.max_active:
             old = self._active.pop(0)
-            updates.append(StateUpdate(old.event_id, ts, {"untracked_at": ts}))
+            updates.append(StateUpdate(old.event_id, ts, {"untracked_at": ts, "ended_at": ts}))
 
         return Step(events=events, state_updates=tuple(updates), features=self._features(bar, atr, new_dir))
 
