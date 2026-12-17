@@ -3,10 +3,12 @@
 Run: python3 tests/test_roadmap.py -v
 """
 import json
+import sys
 import unittest
 from pathlib import Path
 
-from test_brain import BrainCase
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # pytest runs with --import-mode=importlib
+from test_brain import BrainCase  # noqa: E402
 
 FIXTURE = """
 [decisions]
