@@ -492,3 +492,109 @@ def displacement_experiment(bars: pl.DataFrame, events: pl.DataFrame, cost_fn: C
               "metrics": list(metrics), "n_boot": n_boot, "seed": seed}
     log_comparisons("p2_6_displacement", params, rows, log_path=log_path, enabled=log)
     return obs, pl.DataFrame(rows), summary
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# runner, markdown report, real-run entry point
+
+def run_all(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataFrame, cost_fn: CostFn, *,
+            horizons: Sequence[int] = (3, 6, 12), n_boot: int = 2000, seed: int = 0, log_path: Path | None = None,
+            log: bool = True) -> dict[str, pl.DataFrame]:
+    """All three experiments on the SAME arguments: `bars` (bars schema), `events`/`updates` (core event frames from
+    the sweep and displacement detectors, e.g. `smc.suite.run_suite`), and a cost callable. Every compared
+    configuration is appended to the trial log. Returns the report tables."""
+    kw = {"n_boot": n_boot, "seed": seed, "log_path": log_path, "log": log}
+    _, round_cmp = round_number_experiment(bars, cost_fn, horizons=horizons, **kw)
+    rates, _, sweep_cmp = sweep_experiment(bars, events, updates, cost_fn, horizons=horizons, **kw)
+    _, disp_cmp, disp_match = displacement_experiment(bars, events, cost_fn, horizons=horizons, **kw)
+    return {"round_numbers": round_cmp, "sweep_rates": rates, "sweep_outcomes": sweep_cmp, "displacement": disp_cmp,
+            "displacement_match": pl.DataFrame([disp_match])}
+
+
+def to_markdown(df: pl.DataFrame, digits: int = 3) -> str:
+    """Pipe table; floats rounded, NaN/None blank."""
+    def cell(v) -> str:
+        if v is None or (isinstance(v, float) and math.isnan(v)):
+            return ""
+        return f"{v:.{digits}f}" if isinstance(v, float) else str(v)
+    if df.width == 0:
+        return "(empty)"
+    head = "| " + " | ".join(df.columns) + " |\n| " + " | ".join("---" for _ in df.columns) + " |"
+    return "\n".join([head] + ["| " + " | ".join(cell(v) for v in r) + " |" for r in df.iter_rows()])
+
+
+_PREAMBLE = {
+    "round_numbers": "Spec §10 experiment 2. Positive = continuation in the crossing direction. `family` round_00 / round_50 vs the "
+                     "17-pip placebo grid (offset 5, lines within 2 pips of a 00/50 line dropped). baseline=placebo rows are the "
+                     "real-minus-placebo difference with a day-cluster bootstrap 95% CI; baseline=zero rows test the mean itself. "
+                     "net_pips = gross_pips - cost model round trip; exec_pips uses actual bid/ask (do not subtract the model cost from it).",
+    "sweep_outcomes": "Spec §10 experiment 4. Entry at the close of the class-resolution bar, in the class-implied direction "
+                      "(reversal for wick_sweep / failed_breakout, continuation for held_breakout). group real_all = every non-placebo "
+                      "group. Cells under min_n are skipped.",
+    "displacement": "Spec §10 experiment 6. Positive = continuation of the displacement bar's direction; controls match session, "
+                    "ATR[t-1] quantile bucket and body direction.",
+}
+
+
+def write_report(path: Path, title: str, tables: Mapping[str, pl.DataFrame], preamble: str = "") -> Path:
+    """One markdown file: title, preamble, one section per table."""
+    parts = [f"# {title}", "", preamble, ""]
+    for name, df in tables.items():
+        parts += [f"## {name}", "", to_markdown(df), ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(parts))
+    return path
+
+
+def write_reports(results: Mapping[str, pl.DataFrame], out_dir: Path) -> list[Path]:
+    """round_numbers.md, sweep_outcomes.md (rates + outcomes), displacement.md (+ match summary), and a CSV per table."""
+    groups = {"round_numbers": ["round_numbers"], "sweep_outcomes": ["sweep_rates", "sweep_outcomes"],
+              "displacement": ["displacement_match", "displacement"]}
+    out = [write_report(out_dir / f"{g}.md", f"P2.6 {g}", {k: results[k] for k in ks}, _PREAMBLE[g]) for g, ks in groups.items()]
+    for k, df in results.items():
+        df.write_csv(out_dir / f"{k}.csv")
+        out.append(out_dir / f"{k}.csv")
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """REAL-DATA entry point. Do not run before Gate 1 passes (detector contracts still moving). Loads development-year
+    bars only (splits guard), runs the sweep and displacement detectors, costs from the stored dev-years spread profile.
+
+      python -m tcn_alpha.research.detector_experiments --i-confirm-gate1-passed --instrument EUR_USD --tf M5 \\
+          --start 2018-01-01 --end 2019-01-01 --out reports/experiments
+    """
+    import argparse
+    p = argparse.ArgumentParser(prog="python -m tcn_alpha.research.detector_experiments")
+    p.add_argument("--i-confirm-gate1-passed", action="store_true", required=True)
+    p.add_argument("--instrument", default="EUR_USD")
+    p.add_argument("--tf", required=True)
+    p.add_argument("--start", required=True, help="UTC, inclusive (development years only)")
+    p.add_argument("--end", required=True, help="UTC, exclusive")
+    p.add_argument("--out", type=Path, default=Path("reports/experiments"))
+    p.add_argument("--horizons", type=int, nargs="+", default=[3, 6, 12])
+    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=0)
+    a = p.parse_args(argv)
+    # lazy: nothing above this line can touch the data stores
+    from tcn_alpha import config
+    from tcn_alpha.backtest.costs import CostModel
+    from tcn_alpha.data import splits
+    from tcn_alpha.smc.suite import run_suite
+    from tcn_alpha.viz.events import to_utc
+    t0, t1 = to_utc(a.start), to_utc(a.end)
+    if t0 < splits.SPLIT.dev_start or t1 > splits.SPLIT.dev_end:
+        raise SystemExit("window must lie inside the development split")
+    bars = splits.load_bars(a.instrument, a.tf, t0, t1, purpose="development")
+    if bars.height == 0:
+        raise SystemExit("no bars for the requested window")
+    suite = run_suite(bars, a.tf, ["displacement", "sweep"])
+    cost = model_cost(CostModel.from_data_root(config.data_dir(), a.instrument))
+    res = run_all(bars, suite.events, suite.state_updates, cost, horizons=tuple(a.horizons), n_boot=a.n_boot, seed=a.seed)
+    for path in write_reports(res, a.out):
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
