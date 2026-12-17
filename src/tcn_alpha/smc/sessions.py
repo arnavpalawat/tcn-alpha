@@ -9,7 +9,8 @@ Conventions chosen where the spec is open
   bar closing at 02:00 NY is the first bar inside the London killzone; the bar closing at 00:00 NY is the first
   one outside Asia. Wall-clock minute arithmetic ignores DST shifts inside a day (they occur Sunday 02:00 NY,
   when FX is closed).
-- Day of week = weekday of the NY *trading date* (NY wall time + 7h, so 17:00 NY Sunday is already Monday).
+- Day of week = weekday of the NY *trading date* (NY wall time + 7h, so 17:00 NY Sunday is already Monday),
+  taken at ts_close - 1us so the bar CLOSING exactly at the 17:00 FX-day close keeps its own day (Fri 17:00 -> 4).
 - "Midnight open" / "08:30 open" = `mid_o` of the first bar of the current NY calendar day whose `ts_open` is
   >= that instant and within one bar length of it (so gaps never produce a late "open"). Distances (close
   minus open) use mid_c and exist from that bar's close onward; before that, NaN. Coarse TFs: an H1 bar
@@ -27,6 +28,9 @@ Conventions chosen where the spec is open
   until calibrated from S5 spreads; unscheduled events only ever blackout AFTER they happen.
 - Event `asian_range` (direction 0): top/bottom = high/low of mid over the 20:00-00:00 NY window, known at the
   bar closing at 00:00 NY (or the first bar after it if that bar is missing). anchor_at = window start.
+  Bar edges must hit the window edges: the TF must divide 20:00 and 24:00 counted from the 17:00 NY FX-day open
+  (M1..H1, not H2/H4/D). Otherwise ValueError, unless `asian_range=False` (then no asian_range events; every
+  other feature is a function of the close instant only and stays valid on any TF).
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from __future__ import annotations
 import bisect
 import datetime as dt
 import math
+import re
 from collections.abc import Mapping
 from zoneinfo import ZoneInfo
 
@@ -58,6 +63,22 @@ KILLZONES: dict[str, tuple[int, int]] = {
 _BOUNDARIES = sorted({m % 1440 for s, e in KILLZONES.values() for m in (s, e)})
 ROLLOVER_MIN = 17 * 60
 DEFAULT_TIER = (15, 30)  # placeholder (minutes before a scheduled event, minutes after any event)
+
+
+def tf_minutes(tf: str) -> int:
+    """Minutes in a TF label: M5, H1, H4, D/D1, W/W1."""
+    m = re.fullmatch(r"([MHDW])(\d*)", tf)
+    if not m:
+        raise ValueError(f"unrecognised timeframe {tf!r}")
+    return {"M": 1, "H": 60, "D": 1440, "W": 10080}[m[1]] * int(m[2] or 1)
+
+
+def check_tf_divides(tf: str, edges_min: list[int], what: str) -> None:
+    """ValueError unless every NY minute-of-day edge is a bar boundary of `tf` (bars tile from the 17:00 NY FX-day open)."""
+    n = tf_minutes(tf)
+    bad = [e for e in edges_min if (e - ROLLOVER_MIN) % n]
+    if bad:
+        raise ValueError(f"{what}: timeframe {tf} bars do not align with NY minute-of-day edges {sorted(set(bad))}")
 
 
 def _minute(local: dt.datetime) -> float:
@@ -88,8 +109,11 @@ class SessionFeatures(Detector):
 
     def __init__(self, tf: str, news_events: pl.DataFrame | None = None, *, pip: float = 0.0001, atr_n: int = 14,
                  rollover_before_min: float = 5, rollover_after_min: float = 10,
-                 news_tiers: Mapping[str, tuple[float, float]] | None = None) -> None:
+                 news_tiers: Mapping[str, tuple[float, float]] | None = None, asian_range: bool = True) -> None:
         super().__init__(tf)
+        self.asian_range = asian_range
+        if asian_range:
+            check_tf_divides(tf, [20 * 60, 24 * 60], "SessionFeatures asian_range (pass asian_range=False)")
         self.pip = pip
         self.rb, self.ra = rollover_before_min, rollover_after_min
         self._atr = ATR(atr_n)
@@ -186,7 +210,7 @@ class SessionFeatures(Detector):
         d_830, p_830 = self._dist("0830", bar["mid_c"], atr_prev)
         feats: dict[str, float] = {
             "sess_ny_min_sin": ny_s, "sess_ny_min_cos": ny_c, "sess_utc_min_sin": u_s, "sess_utc_min_cos": u_c,
-            "sess_dow": (local.replace(tzinfo=None) + dt.timedelta(hours=7)).weekday(),
+            "sess_dow": (local.replace(tzinfo=None) - dt.timedelta(microseconds=1) + dt.timedelta(hours=7)).weekday(),
             **{f"sess_kz_{k}": v for k, v in kz.items()},
             "sess_min_since_window_start": since, "sess_min_to_boundary": to_b,
             "sess_dst_gap": int(bool(local.dst()) != bool(uk.dst())),
@@ -198,6 +222,6 @@ class SessionFeatures(Detector):
         }
         if self._news:
             feats.update(self._news_feats(t))
-        events = self._asian(bar, t, local, m)
+        events = self._asian(bar, t, local, m) if self.asian_range else ()
         self._atr.update(bar["mid_h"], bar["mid_l"], bar["mid_c"])
         return Step(events=events, features=feats)

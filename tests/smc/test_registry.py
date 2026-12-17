@@ -1,5 +1,6 @@
 import datetime as dt
 import math
+import random
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -150,15 +151,112 @@ def test_ssl_breach_uses_bid_low_only():
     assert not swept(r, L_SSL)
 
 
-def test_breach_update_shape_and_not_on_creation_bar():
+def test_breach_update_shape():
     res = breach_run({"ask_h": 1.1060}, "ask_h")
     ups = [u for s in res.steps for u in s.state_updates]
     assert [u.known_at for u in ups if u.event_id.endswith(":221")] == [res.features["ts_close"][3]]
     u = next(u for u in ups if u.event_id.endswith(":221"))
     assert u.changes["swept_kind"] == "breach" and u.changes["swept_at"] == u.known_at
-    # created at bar 0, so a level created on a bar is never breached by that bar
-    bars = make_bars([(1.1040, 1.1060, 1.1038, 1.1040)])
-    assert not [u for s in run_detector(reg(), bars).steps for u in s.state_updates if u.event_id.endswith(":221")]
+
+
+def test_grid_level_already_traded_through_is_swept_on_creation_bar():
+    bars = make_bars([(1.1040, 1.1060, 1.1038, 1.1040)] * 2)  # ask_h 1.10605 > 1.1050 + eps at the bar that creates it
+    res = run_detector(reg(), bars)
+    ts0 = res.features["ts_close"][0]
+    (e,) = [e for e in res.steps[0].events if e.attrs["level_type"] == "round" and e.price == 1.1050]
+    (u,) = [u for u in res.steps[0].state_updates if u.event_id == e.event_id]
+    assert u.known_at == ts0 == e.known_at and u.changes == {"swept_at": ts0, "swept_kind": "breach"}
+    assert not [u for s in res.steps[1:] for u in s.state_updates if u.event_id == e.event_id]  # swept exactly once
+    assert math.isnan(res.features["reg_round_bsl_dist_pips"][0]) and math.isnan(res.features["reg_bsl_dist_pips"][0])  # unswept books only
+    d = reg()
+    d.update_many(bars)
+    assert next(l for l in d.levels() if l["event"].event_id == e.event_id)["swept_at"] == ts0
+    # inside eps on its creation bar: stays unswept
+    r2 = run_detector(reg(), make_bars([(1.1040, 1.10505, 1.1038, 1.1040)]))
+    assert not [u for s in r2.steps for u in s.state_updates if u.event_id.endswith(":221")]
+    # SSL side, placebo grid included: a bar through every lower level sweeps them all at creation
+    r3 = run_detector(reg(), make_bars([(1.1040, 1.1042, 1.0900, 1.1040)]))
+    swept_ids = {u.event_id for u in r3.steps[0].state_updates}
+    assert any(i.startswith("reg:M5:placebo") for i in swept_ids) and any(i.startswith("reg:M5:round") for i in swept_ids)
+
+
+def test_period_level_on_time_not_tested_at_creation_but_late_one_is():
+    spike = (1.10, 1.1100, 1.0995, 1.10)
+    flat_ = (1.10, 1.1005, 1.0995, 1.10)
+    d0 = make_bars([flat_] * 6, start=ny(2024, 1, 8, 16, 35))  # first (partial) day, never emitted
+    # on time: the 17:00 closing bar defines the extreme (ask_h 1.11005 > pdh 1.1100) and must not "breach" it
+    on_time = run_detector(reg(), pl.concat([d0, make_bars([flat_] * 5 + [spike], start=ny(2024, 1, 9, 16, 35))]))
+    assert [e.attrs["late"] for e in on_time.steps[-1].events if e.attrs["level_type"] in ("pdh", "pdl")] == [False, False]
+    assert not [u for s in on_time.steps for u in s.state_updates if ":pdh:" in u.event_id or ":pdl:" in u.event_id]
+    # late: 17:00 bar missing, the next FX day's first bar emits the level (attrs.late) and may already trade through it
+    d1 = make_bars([flat_] * 5, start=ny(2024, 1, 9, 16, 35))
+    for first_bar, expect in ((spike, True), (flat_, False)):
+        res = run_detector(reg(), pl.concat([d0, d1, make_bars([first_bar], start=ny(2024, 1, 10, 16, 35))]))
+        last = res.steps[-1]
+        (pdh,) = [e for e in last.events if e.attrs["level_type"] == "pdh"]
+        assert pdh.attrs["late"] is True and pdh.anchor_at < pdh.known_at
+        got = [u for u in last.state_updates if u.event_id == pdh.event_id]
+        assert bool(got) is expect and (not got or got[0].known_at == pdh.known_at)
+    assert_detector_contract(lambda: reg(), pl.concat([d0, d1, make_bars([spike] + [flat_] * 5, start=ny(2024, 1, 10, 16, 35))]),
+                             n_trials=6)
+
+
+def test_nan_spread_is_an_error():
+    bars = make_bars([(1.10, 1.1005, 1.0995, 1.10)] * 3).with_columns(
+        spread_mean=pl.when(pl.int_range(pl.len()) == 2).then(float("nan")).otherwise(pl.col("spread_mean")))
+    d = reg()
+    d.update(next(bars.head(1).iter_rows(named=True)))
+    with pytest.raises(ValueError, match="non-finite"):
+        d.update_many(bars.tail(2))
+
+
+def test_session_levels_timeframe_guard_and_coarse_period_levels():
+    for tf in ("M1", "M5", "M15", "M30", "H1"):
+        LevelRegistry(tf)
+    for tf in ("H2", "H4", "D"):
+        with pytest.raises(ValueError, match="session_levels"):
+            LevelRegistry(tf)
+    with pytest.raises(ValueError):
+        LevelRegistry("Q7")
+    for tf, minutes in (("H4", 240), ("D", 1440)):  # period levels still work; sessions are off
+        res = run_detector(LevelRegistry(tf, session_levels=False), weeks(SUNDAYS, minutes))
+        types = {e.attrs["level_type"] for s in res.steps for e in s.events}
+        assert {"pdh", "pwh", "pmh"} <= types and not any(t.startswith(("asia", "london", "nyam")) for t in types)
+        assert res.features["reg_asia_running_high"].is_nan().all()
+        assert [e.known_at for s in res.steps for e in s.events if e.attrs["level_type"] == "pmh"] == [ny(2024, 3, 29, 17)]
+
+
+# ---------------------------------------------------------------- multi-week in-session fixture
+SUNDAYS = [dt.date(2024, 2, 25)] + [dt.date(2024, 3, d) for d in (3, 10, 17, 24, 31)]  # US DST Mar 10; Fri Mar 29 = last FX day of March; 1st week/month partial
+
+
+def weeks(sundays, minutes=60, seed=0):
+    """In-session-only bars, closes Sun 17:00+tf .. Fri 17:00 NY per week (the real feed shape)."""
+    rng, p, frames = random.Random(seed), 1.10, []
+    for sun in sundays:
+        start, fri = ny(sun.year, sun.month, sun.day, 17) + dt.timedelta(minutes=minutes), sun + dt.timedelta(days=5)
+        n = int((ny(fri.year, fri.month, fri.day, 17) - start).total_seconds() / 60 / minutes) + 1
+        ohlc = []
+        for _ in range(n):
+            o = p
+            p = o + rng.gauss(0, 0.0003)
+            ohlc.append((o, max(o, p) + abs(rng.gauss(0, 0.0001)), min(o, p) - abs(rng.gauss(0, 0.0001)), p))
+        frames.append(make_bars(ohlc, start=start, minutes=minutes))
+    return pl.concat(frames)
+
+
+def test_multiweek_contract_and_period_levels_across_dst_and_friday_month_end():
+    bars = weeks(SUNDAYS)
+    assert_detector_contract(lambda: LevelRegistry("H1"), bars, n_trials=3)
+    assert_detector_contract(lambda: LevelRegistry("H1", swings="own"), bars, n_trials=3)
+    res = run_detector(LevelRegistry("H1"), bars)
+    got = lambda t: sorted(e.known_at for s in res.steps for e in s.events if e.attrs["level_type"] == t)
+    assert got("pwh") == [ny(2024, 3, d, 17) for d in (8, 15, 22, 29)] + [ny(2024, 4, 5, 17)]  # Fri closes; DST flips after the 8th
+    assert got("pwh")[0] == dt.datetime(2024, 3, 8, 22, tzinfo=dt.timezone.utc) and got("pwh")[1] == dt.datetime(2024, 3, 15, 21, tzinfo=dt.timezone.utc)
+    assert got("pmh") == [ny(2024, 3, 29, 17)] and got("pml") == got("pmh")
+    assert len(got("pdh")) == 29 and got("pdh")[0] == ny(2024, 2, 27, 17)  # Mon Feb 26 is the partial first day
+    assert all(e.attrs["late"] is False for s in res.steps for e in s.events if e.attrs["group"] in ("pd", "pw", "pm", "asia", "london", "nyam"))
+    assert len(got("london_high")) >= 20 and len(got("asia_high")) >= 20
 
 
 # ---------------------------------------------------------------- hand-checked features
@@ -199,14 +297,9 @@ def test_round_attrs_and_placebo():
     assert all(math.isclose(((e.price - 0.0005) / 0.0017) % 1, 0, abs_tol=1e-6) or math.isclose(((e.price - 0.0005) / 0.0017) % 1, 1, abs_tol=1e-6) for e in pl_)
 
 
-def test_swing_instance_matches_list():
-    bars = random_bars(300, seed=5)
-    sp = SwingPivots("M5")
-    sp.update_many(bars)  # instance already far ahead: registry must still release pivots at their own known bar
-    a = run_detector(reg(swings=sp), bars)
-    b = run_detector(reg(swings=swing_events(bars)), bars)
-    key = lambda r: sorted((e.known_at, e.price) for s in r.steps for e in s.events if e.attrs["group"] == "swing")
-    assert key(a) == key(b) and len(key(a)) > 5
+def test_external_swing_instance_refused():
+    with pytest.raises(TypeError, match="own"):
+        reg(swings=SwingPivots("M5"))
 
 
 def test_own_swings_released_at_pivot_known_at_and_contract():
