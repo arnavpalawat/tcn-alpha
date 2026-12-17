@@ -5,6 +5,8 @@ description = "SMC-aware concept-bottleneck ensemble for EURUSD"
 requires-python = ">=3.12"
 dependencies = [
     "certifi",
+    "numpy>=1.26",
+    "plotly>=5.0",
     "polars>=1.0",
 ]
 
