@@ -151,3 +151,22 @@ def test_scale_is_parameterised():
 @pytest.mark.parametrize("kw,seed", [({}, 0), ({"scale": "int"}, 4)])
 def test_contract_t1_t4_t5(kw, seed):
     assert_detector_contract(lambda: DealingRange("M5", **kw), random_bars(400, seed=seed))
+
+
+# ------------------------------------------------------------------ depth is measured from the PIVOT bar
+LEG = [(1.105, 1.100), (1.104, 1.099), (1.103, 1.095), (1.106, 1.098), (1.108, 1.100),
+       (1.115, 1.106), (1.125, 1.114), (1.118, 1.097), (1.124, 1.120), (1.123, 1.119)]
+
+
+@pytest.mark.parametrize("scale,kw", [("int", {"n_int": 2, "n_ext": 50}), ("ext", {"n_int": 50, "n_ext": 2})])
+def test_retracement_depth_counts_bars_between_pivot_and_confirmation(scale, kw):
+    # swing high 1.125 (anchor row 6) confirms at row 8; the leg already fell to 1.097 on row 7, before confirmation.
+    bars = make_bars([((h + l) / 2, h, l, (h + l) / 2) for h, l in LEG])
+    f = run_detector(DealingRange("M5", scale=scale, **kw), bars).features
+    assert f["dr_leg_dir"][8] == -1
+    assert f["dr_retracement_depth"][8] == pytest.approx((1.125 - 1.097) / (1.125 - 1.095))  # not 0.167 (row 8 only)
+    assert f["dr_retracement_depth"][8] > 0.9
+    # the low 1.097 / pivot-bar extremes do not leak backwards: nothing exists before the range does
+    assert all(math.isnan(f["dr_retracement_depth"][i]) for i in range(8))
+    # a later low pivot restarts the leg from ITS pivot bar (row 7, low 1.097 confirms at row 9)
+    assert f["dr_leg_dir"][9] == 1 and f["dr_retracement_depth"][9] == pytest.approx((1.124 - 1.097) / (1.125 - 1.097))
