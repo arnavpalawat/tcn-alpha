@@ -2,6 +2,7 @@
 
 Research into Smart Money Concepts (SMC/ICT) for the smc-ml project, which trades EURUSD intraday and
 scalps, trains on Dukascopy bid/ask ticks, uses a concept-bottleneck network, and aims at live trading.
+**Building from this?** Use [docs/smc-spec.md](../../docs/smc-spec.md), the causal, parameterized detector spec distilled from these files.
 Every concept is scored with the same rubric, [RUBRIC.md](RUBRIC.md). The composite weights evidence (E)
 and causal definability (D) above popularity (P), so **a high rank means "worth building", not "proven
 edge"**.
