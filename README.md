@@ -1,0 +1,109 @@
+# smc-ml
+
+A small, interpretable machine-learning system for trading **EURUSD**. It uses Smart Money Concepts
+(SMC/ICT) as its vocabulary and tries to prove, with rigorous statistics, whether those concepts
+carry any edge after costs before risking money.
+
+> **Living document.** The [Status](#status) section is updated whenever a work package merges into
+> `main` (see `AGENTS.md`, step 5). Deep detail lives in [`docs/`](docs/) and [`research/`](research/).
+
+## What kind of model this is
+
+It's a **meta-labeling ensemble built around a concept-bottleneck network**. It doesn't scan prices
+freely for patterns. Rule-based SMC detectors propose trades, and the model only decides **whether
+to take each one and how large**.
+
+```
+OANDA 5-second bid/ask candles (EURUSD 2010→)
+  → bars M1…W (bid/ask/mid + spread, 17:00 New York trading day)
+  → causal SMC detectors: swings, structure (BOS/CHoCH), displacement, FVG, order blocks,
+    liquidity levels and sweeps, dealing range, sessions/killzones, news
+  → setup generator: HTF bias → liquidity sweep → CHoCH/BOS with displacement → return into OB/FVG
+  → triple-barrier labels: stop beyond the sweep, target at the opposing liquidity
+  → models ─┬─ concept-bottleneck TCN (~20–100k params)
+            ├─ LightGBM on the concept features
+            └─ logistic baseline
+  → stacker on out-of-sample predictions → calibration → fractional-Kelly sizing → risk layer
+  → one shared code path for backtest and OANDA live trading
+```
+
+- **Concept-bottleneck TCN.** A small temporal convolutional net. Its middle layer has one unit per SMC
+  concept (BOS, CHoCH, sweep, in-FVG, displacement, …), and each unit is trained to match a
+  detector's label. The decision head only sees those concept units plus explicit context (session,
+  volatility regime, spread). Its output is **P(take-profit before stop-loss)** for a proposed setup.
+  The concept encoder may be pre-trained on GBPUSD and USDJPY, but every decision and evaluation is
+  EURUSD-only.
+- **Why this shape.** Forcing the network through known concepts keeps it small, inspectable (you can
+  check whether the "FVG unit" fires on FVGs) and hard to overfit. An **unconstrained network of the
+  same size** is trained alongside as an upper bound. If it clearly beats the bottleneck model, the
+  SMC concepts are not where the signal is.
+- **Honest prior.** The research ([`research/smc/`](research/smc/)) found no peer-reviewed evidence
+  that SMC concepts have an edge on EURUSD. The best-supported effects are timing (sessions, news)
+  and order clustering at round numbers. The project is built to discover "no edge" cheaply, not to
+  assume one exists.
+- **Proposed extension (not on the roadmap yet).** A "self-discovery" model that is never told SMC,
+  pretrained to predict future high/low ranges and then probed for ICT-like features, to compare
+  against the supervised bottleneck.
+
+## How results are kept honest
+
+- **Causal detectors only.** Every event is stamped with `known_at`, the bar where it first became
+  knowable. A truncation test (T1) proves no detector uses future bars.
+- **Sealed holdout.** Data is split into development 2010–2021, validation 2022–2023, and a **sealed
+  holdout 2024–2026**. Loaders refuse sealed dates, and the holdout can be opened exactly once, after
+  Gate 4.
+- **Purged, embargoed walk-forward CV.** Every experiment is logged as a trial. Results are judged by
+  deflated Sharpe ratio, probability of backtest overfitting (PBO), and an SPA test against
+  random-entry and placebo-zone baselines, net of OANDA spreads.
+- **User gates G0–G7.** Each phase ends with an explicit go/no-go from the project owner.
+
+## Status
+
+_Last updated: 2026-12-17 · `main` @ 11555f0_
+
+| Phase | State |
+|---|---|
+| 0 · Data | Scaffold, bar builder, news schedule, splits + holdout guard **done**. OANDA download/decode/QA in progress. Spread profile and cross-source check waiting on QA. |
+| 3 · Validation harness | Trial log, purged CV, DSR/PBO/SPA, synthetic verification **done**. **Gate 3 awaiting user.** |
+| 1 · Detectors | Framework + T1/T4/T5 harness, chart viewer, time features, level registry, swings, displacement, FVG, dealing range **done**. Structure BOS/CHoCH **in review** (post-CHoCH refinement d-aa6e). Order blocks, sweeps, HTF alignment next. |
+| 2 · Setups, labels, raw edge | Not started (needs Gate 0 / Gate 1). |
+| 4 · Models | Not started (needs Gate 2). Modal runner is ready to build. |
+| 5–7 · Holdout, practice, live | Not started. |
+
+Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain read Decisions`.
+
+## Repository map
+
+| Path | What |
+|---|---|
+| `src/smc_ml/data/` | OANDA client, raw store, candles, bars, QA, news, splits + holdout guard |
+| `src/smc_ml/smc/` | Detector framework (`core.py`, `testing.py`) and the causal detectors |
+| `src/smc_ml/validation/` | Trial log, purged walk-forward CV, DSR/PBO/SPA, synthetic harness checks |
+| `src/smc_ml/viz/` | Chart viewer: bars plus detector events, drawn at `known_at` |
+| `docs/PLAN.md` | Master plan: architecture, model, anti-overfitting stack, phases |
+| `docs/smc-spec.md` | Detector spec: causal rules, parameters, settled user decisions |
+| `docs/ROADMAP.md`, `docs/roadmap.toml` | Work packages, dependencies, gates |
+| `research/smc/` | SMC concept research and importance ranking (start with `README.md`) |
+| `reports/` | Generated reports (harness verification, data QA, …) |
+| `AGENTS.md` | How agents collaborate: brain, claims, branches, subagents |
+
+## Quick start
+
+```sh
+# Python 3.12+. uv is the intended runner; plain pip works too.
+pip install -e ".[dev]"
+cp .env.template .env               # add OANDA practice credentials
+python -m pytest -q                 # full test suite
+
+smc-data download ...               # fetch raw OANDA S5 candles (resumable); see `smc-data -h`
+smc-data build ...                  # decode raw days into monthly parquet
+python -m smc_ml.viz --tf M15 --start 2010-03-01 --end 2010-03-03 --out chart.html
+```
+
+Market data lives in the git-ignored `data/` directory, shared by all worktrees.
+
+## How work happens here
+
+Several AI agents work in parallel, each on its own branch and worktree. They coordinate through a
+shared, self-compacting **brain** (`scripts/brain`) and a work-package roadmap. One integrator merges
+reviewed work into `main`, and only the project owner approves gates. See [`AGENTS.md`](AGENTS.md).
