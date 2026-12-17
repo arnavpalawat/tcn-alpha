@@ -112,3 +112,9 @@ def test_pick_time_refuses_when_no_reaction():
     s5 = _reaction_s5(dt.datetime(2010, 3, 16, 18, 15, tzinfo=UTC), burst=0.00001)
     t, _ = news.pick_time(s5, "2010-03-16", ["14:00", "14:15"])
     assert t is None
+
+
+def test_convention_time_source_accepted(tmp_path):
+    ev = news.load_events(write(tmp_path, [f"FOMC,2010-03-16,14:15,America/New_York,true,convention,{URL}"]))
+    assert ev["time_source"].item() == "convention"
+    assert ev["ts"].item() == dt.datetime(2010, 3, 16, 18, 15, tzinfo=UTC)  # EDT
