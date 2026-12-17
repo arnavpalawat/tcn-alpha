@@ -37,7 +37,7 @@ import datetime as dt
 import hashlib
 import json
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -170,7 +170,7 @@ class _Setup:
     zone: tuple[float, float, str, str] | None = None  # top, bottom, type, s3_event_id
 
 
-def _index_events(res: SuiteResult, scale: str) -> tuple[dict, dict]:
+def _index_events(res: SuiteResult) -> tuple[dict, dict]:
     """known_at -> [(kind, row, attrs)] and known_at -> [(event_id, changes)] for the types the generator reads."""
     ev_at: dict[dt.datetime, list] = defaultdict(list)
     for r in res.events.iter_rows(named=True):
@@ -434,7 +434,7 @@ class _Gen:
 
     # ---- driver
     def run(self) -> None:
-        ev_at, up_at = _index_events(self.res, self.p.scale)
+        ev_at, up_at = _index_events(self.res)
         for i, ts in enumerate(self.ts):
             self._apply(i, ev_at, up_at)
             self._crt_fold(i)
