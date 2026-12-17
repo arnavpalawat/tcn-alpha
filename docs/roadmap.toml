@@ -165,3 +165,130 @@ paths = []
 deliverable = "User approval"
 kind = "gate"
 
+# ------------------------------------------------------------------ phase 1: detectors
+[[wp]]
+id = "P1.0"
+phase = 1
+lane = "detectors"
+title = "Detector framework: event record, incremental interface, T1 truncation harness, T4/T5, fixtures"
+deps = ["P0.4"]
+paths = ["src/smc_ml/smc/core.py", "src/smc_ml/smc/testing.py", "tests/smc/test_core.py"]
+deliverable = "Event record in Contracts; generic T1 test any detector plugs into"
+
+[[wp]]
+id = "P1.1"
+phase = 1
+lane = "detectors"
+title = "Chart viewer for detector sign-off (bars + events overlay)"
+deps = ["P0.4"]
+paths = ["src/smc_ml/viz"]
+deliverable = "Renders any detector's events on bars for a date range"
+
+[[wp]]
+id = "P1.A"
+phase = 1
+lane = "detectors-time"
+title = "Time features: killzones, opens, rollover, news windows (spec D11)"
+deps = ["P1.0", "P0.7"]
+decisions = ["D5", "D7"]
+paths = ["src/smc_ml/smc/time.py", "tests/smc/test_time.py"]
+deliverable = "Deterministic time features + T3 DST test"
+
+[[wp]]
+id = "P1.B"
+phase = 1
+lane = "detectors-levels"
+title = "Level registry: PDH/PDL…, session H/L, round numbers + placebo grid (spec D6)"
+deps = ["P1.0"]
+decisions = ["D5", "D7"]
+paths = ["src/smc_ml/smc/registry.py", "tests/smc/test_registry.py"]
+deliverable = "Append-only registry + per-bar distance features (T5)"
+
+[[wp]]
+id = "P1.C1"
+phase = 1
+lane = "detectors-structure"
+title = "Swing pivots, internal/external scales (spec D1)"
+deps = ["P1.0"]
+decisions = ["D4"]
+paths = ["src/smc_ml/smc/swings.py", "tests/smc/test_swings.py"]
+deliverable = "Confirmed pivots stamped at known_at"
+
+[[wp]]
+id = "P1.C2"
+phase = 1
+lane = "detectors-structure"
+title = "Structure state + BOS/CHoCH (spec D2, D3)"
+deps = ["P1.C1", "P1.D1"]
+decisions = ["D2", "D4"]
+paths = ["src/smc_ml/smc/structure.py", "tests/smc/test_structure.py"]
+deliverable = "Structure state and break events with displacement attrs"
+
+[[wp]]
+id = "P1.C3"
+phase = 1
+lane = "detectors-structure"
+title = "HTF alignment on completed HTF bars (spec D5) + T2 test"
+deps = ["P1.C2"]
+paths = ["src/smc_ml/smc/htf.py", "tests/smc/test_htf.py"]
+deliverable = "htf_state/aligned features; T2 passes"
+
+[[wp]]
+id = "P1.D1"
+phase = 1
+lane = "detectors-imbalance"
+title = "Displacement (spec D4)"
+deps = ["P1.0"]
+paths = ["src/smc_ml/smc/displacement.py", "tests/smc/test_displacement.py"]
+deliverable = "disp flag + disp_score"
+
+[[wp]]
+id = "P1.D2"
+phase = 1
+lane = "detectors-imbalance"
+title = "FVG + fill state (spec D8)"
+deps = ["P1.0"]
+decisions = ["D2"]
+paths = ["src/smc_ml/smc/fvg.py", "tests/smc/test_fvg.py"]
+deliverable = "FVG events with running fill state"
+
+[[wp]]
+id = "P1.E1"
+phase = 1
+lane = "detectors-imbalance"
+title = "Order block + mitigation (spec D9)"
+deps = ["P1.C2", "P1.D2"]
+decisions = ["D1", "D2", "D8"]
+paths = ["src/smc_ml/smc/orderblock.py", "tests/smc/test_orderblock.py"]
+deliverable = "OB events with disp/fvg_left/liquidity_taken attrs"
+
+[[wp]]
+id = "P1.E2"
+phase = 1
+lane = "detectors-levels"
+title = "EQH/EQL + sweep vs breakout (spec D6, D7)"
+deps = ["P1.B", "P1.C1"]
+decisions = ["D6"]
+paths = ["src/smc_ml/smc/sweep.py", "tests/smc/test_sweep.py"]
+deliverable = "Sweep events with delayed-confirmation class"
+
+[[wp]]
+id = "P1.E3"
+phase = 1
+lane = "detectors-structure"
+title = "Dealing range + pd_pos (spec D10)"
+deps = ["P1.C1"]
+decisions = ["D8"]
+paths = ["src/smc_ml/smc/dealing_range.py", "tests/smc/test_dealing_range.py"]
+deliverable = "Continuous pd_pos + retracement depth"
+
+[[wp]]
+id = "G1"
+phase = 1
+lane = "integrator"
+title = "Gate 1: T1–T6 pass; user signs off detector charts"
+deps = ["G0", "P1.1", "P1.A", "P1.C3", "P1.E1", "P1.E2", "P1.E3"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
