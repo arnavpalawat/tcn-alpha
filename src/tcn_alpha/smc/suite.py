@@ -17,7 +17,6 @@ import datetime as dt
 import importlib
 import json
 import math
-import random
 import sys
 import time
 from collections import defaultdict
@@ -29,7 +28,7 @@ import polars as pl
 
 from tcn_alpha import config
 from tcn_alpha.data import splits
-from tcn_alpha.smc.core import Detector, RunResult, events_frame, updates_frame
+from tcn_alpha.smc.core import Detector, run_detector
 from tcn_alpha.smc.dealing_range import DealingRange
 from tcn_alpha.smc.displacement import Displacement
 from tcn_alpha.smc.equal_levels import EqualLevels
@@ -39,12 +38,12 @@ from tcn_alpha.smc.sessions import SessionFeatures
 from tcn_alpha.smc.structure import MarketStructure
 from tcn_alpha.smc.sweep import SweepDetector
 from tcn_alpha.smc.swings import SwingPivots
-from tcn_alpha.smc.testing import _make, _norm_seq
+from tcn_alpha.smc.testing import check_t1
 from tcn_alpha.viz.chart import render
 from tcn_alpha.viz.events import to_utc
 
 DETECTORS: dict[str, Callable[[str], Detector]] = {
-    "sessions": SessionFeatures, "registry": LevelRegistry, "swings": SwingPivots, "displacement": Displacement,
+    "sessions": SessionFeatures, "registry": lambda tf: LevelRegistry(tf, swings="own"), "swings": SwingPivots, "displacement": Displacement,
     "fvg": FVG, "structure": MarketStructure, "dealing_range": DealingRange, "equal_levels": EqualLevels,
     "sweep": SweepDetector,
 }
@@ -69,7 +68,8 @@ class SuiteResult:
 def _join_features(frames: list[pl.DataFrame]) -> pl.DataFrame:
     """Join per-detector feature frames on ts_close (all share the same bars, so this is an exact key join; no
     event time other than ts_close is involved). A column name may repeat only if the values are identical
-    (MarketStructure embeds a Displacement and re-emits its disp_* columns); anything else is a collision."""
+    (MarketStructure embeds a Displacement and re-emits disp, disp_dir, disp_score, disp_move, spread_flag; this
+    is deliberate and structure.py stays as is); anything else is a collision."""
     out = frames[0]
     for f in frames[1:]:
         dup = [c for c in f.columns if c in out.columns and c != TS]
@@ -83,23 +83,12 @@ def _join_features(frames: list[pl.DataFrame]) -> pl.DataFrame:
     return out
 
 
-def _run(det: Detector, bars: pl.DataFrame) -> RunResult:
-    """core.run_detector with full-length schema inference for the feature frame. core.run_detector infers the
-    schema from the first 100 rows and fails on real data (LevelRegistry: NaN after an all-null prefix). Same
-    code path otherwise (update_many, events_frame, updates_frame). Retire this once core is fixed."""
-    steps = det.update_many(bars)
-    dtype = bars.schema[TS]
-    feats = pl.DataFrame([{TS: t, **s.features} for t, s in zip(bars[TS], steps)], infer_schema_length=None).with_columns(pl.col(TS).cast(dtype))
-    return RunResult(events_frame((e for s in steps for e in s.events), dtype),
-                     updates_frame((u for s in steps for u in s.state_updates), dtype), feats, steps)
-
-
 def run_suite(bars: pl.DataFrame, tf: str, names: Sequence[str] | None = None) -> SuiteResult:
     names = list(names or DETECTORS)
     evs, ups, feats, secs = [], [], [], {}
     for n in names:
         t = time.perf_counter()
-        r = _run(DETECTORS[n](tf), bars)
+        r = run_detector(DETECTORS[n](tf), bars)
         secs[n] = time.perf_counter() - t
         evs.append(r.events.with_columns(detector=pl.lit(n)))
         ups.append(r.state_updates.with_columns(detector=pl.lit(n)))
@@ -174,18 +163,11 @@ def nan_rates(features: pl.DataFrame) -> dict[str, float]:
 
 
 def t1_truncation(factory: Callable[..., Detector], bars: pl.DataFrame, k: int = 3, seed: int = 0) -> str | None:
-    """T1 on one detector: steps (events, updates, features) of a run on bars[:cut] must equal the full run's steps
-    through cut-1, for k random cuts. Same rule as testing.check_t1 but on steps only, so it works where
-    core.run_detector's frame building fails. A factory may take the frame it runs on (testing._make).
-    Returns None, or a description of the first mismatch."""
-    full = _make(factory, bars).update_many(bars)
-    rng = random.Random(seed)
-    for cut in sorted({rng.randint(1, bars.height) for _ in range(k)}):
-        part = _make(factory, bars.head(cut)).update_many(bars.head(cut))
-        for i, (a, b) in enumerate(zip(full, part)):
-            for what in ("events", "state_updates", "features"):
-                if _norm_seq(getattr(a, what)) != _norm_seq(getattr(b, what)):
-                    return f"cut {cut}: {what} differ at bar {i} ({bars[TS][i]})"
+    """T1 on one detector via testing.check_t1 (k random cuts + first/last bar). Returns None or the failure text."""
+    try:
+        check_t1(factory, bars, n_trials=k, seed=seed)
+    except AssertionError as e:
+        return str(e)[:300]
     return None
 
 
