@@ -89,6 +89,9 @@ scripts/brain replace-section Contracts --archive-old < /tmp/c.md
 - `scripts/brain done <w-id> "what shipped, where, any follow-ups"`, or
   `scripts/brain release <w-id> --reason "…"` if you abandon the task.
 - Before you merge or open a PR, re-read Contracts and Messages so you don't merge against a stale contract.
+- **Keep `README.md` current.** Whoever merges a work package into `main` (the integrator) updates the
+  README **Status** table and its `Last updated` line in the same merge. If a change alters what the model
+  is or how it's run, update those README sections too.
 
 ## Subagents: parallelize by default
 
