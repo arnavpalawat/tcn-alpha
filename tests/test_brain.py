@@ -213,6 +213,30 @@ class BrainTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no active claim", r.stderr)
 
+    def test_small_commit_passes_and_updates_claim_in_realtime(self):
+        wt = self.feature()
+        p = self.bdir / "BRAIN.md"
+        p.write_text(p.read_text().replace("] 20", "] 19", 1))  # backdate claim
+        self.sh("git", "commit", "-qam", "backdate", cwd=self.bdir)
+        self.write(wt, "src/a.py", 10)
+        self.sh("git", "add", "-A", cwd=wt)
+        self.sh("git", "commit", "-qm", "Add loader stub", cwd=wt)
+        sha = self.sh("git", "rev-parse", "--short", "HEAD", cwd=wt).stdout.strip()
+        line = [l for l in self.text().splitlines() if "@a1" in l][0]
+        self.assertIn(f"last: {sha} Add loader stub", line)
+        self.assertNotIn("] 19", line)  # activity refreshed the timestamp
+        self.write(wt, "src/b.py", 2)
+        self.sh("git", "add", "-A", cwd=wt)
+        self.sh("git", "commit", "-qm", "Add parser stub", cwd=wt)
+        line = [l for l in self.text().splitlines() if "@a1" in l][0]
+        self.assertIn("Add parser stub", line)
+        self.assertEqual(line.count("last: "), 1)  # replaced, not appended
+        self.assertIn("progress feat/x", self.sh("git", "log", "-1", "--format=%s", cwd=self.bdir).stdout)
+        # hook env must not leak: feature tree clean, no brain commits on the feature branch
+        self.assertEqual(self.sh("git", "status", "--porcelain", cwd=wt).stdout, "")
+        self.assertEqual(self.sh("git", "status", "--porcelain", cwd=self.bdir).stdout, "")
+        self.assertNotIn("brain:", self.sh("git", "log", "--format=%s", "feat/x", cwd=wt).stdout)
+
     def test_commit_dash_a_uses_temp_index(self):
         wt = self.feature()
         self.write(wt, "src/a.py", 1)

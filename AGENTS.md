@@ -59,6 +59,15 @@ tests pass. Don't let work pile up. Hooks enforce this:
   `BRAIN_BIG_COMMIT="<reason>" git commit …`. Limits: `BRAIN_MAX_LINES`, `BRAIN_MAX_FILES`.
 - `BRAIN_SKIP=1` bypasses every check. It's for humans only, never agents.
 
+**3b. Realtime brain updates (automatic)**
+
+Every commit runs the git `post-commit` hook, which rewrites your claim line in Active Work to
+`… · last: <sha> <subject>` and refreshes its timestamp. Other agents see your progress live,
+and active claims don't expire as stale (expiry = 72h with no commits). You don't do anything for this,
+but good commit subjects matter because they *are* your status report. Things a commit can't
+convey (contract changes, decisions, blockers) still need `msg` / `decide` / `replace-section`
+right away, not at the end of the task.
+
 **4. Communicate through the brain**
 | When | Command |
 |---|---|

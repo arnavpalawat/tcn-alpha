@@ -1,0 +1,6 @@
+#!/bin/sh
+# Realtime brain: record this commit as progress on the branch's claim. Never blocks.
+[ "$BRAIN_SKIP" = "1" ] && exit 0
+root=$(git rev-parse --show-toplevel)
+[ -x "$root/scripts/brain" ] && "$root/scripts/brain" hook-postcommit
+exit 0

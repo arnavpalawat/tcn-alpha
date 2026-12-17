@@ -552,6 +552,10 @@ def in_scope(path: str, files: list[str]) -> bool:
     return not files or any(overlaps(path, f) for f in files)
 
 
+def worktree_git_path(name: str) -> Path:
+    return Path(git("rev-parse", "--path-format=absolute", "--git-path", name))
+
+
 def hook_cwd() -> None:
     if os.environ.get("CLAUDE_PROJECT_DIR"):
         os.chdir(os.environ["CLAUDE_PROJECT_DIR"])
@@ -669,6 +673,38 @@ def cmd_hook_precommit(a):
         raise SystemExit(1)
 
 
+def cmd_hook_postcommit(a):
+    """Realtime progress: stamp the branch's claim with the latest commit. Never fails the commit."""
+    try:
+        branch = current_branch()
+        if branch in (BRANCH, "detached") or any(
+                worktree_git_path(n).exists() for n in ("rebase-merge", "rebase-apply")):
+            return
+        d = find_brain_dir()
+        if d is None:
+            return
+        sha, subject = git("log", "-1", "--format=%h%x09%s").split("\t", 1)
+        changed = git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r",
+                      "--no-renames", "HEAD").splitlines()
+        with transaction(f"progress {branch} {sha}") as (doc, _):
+            mine = claims_for_branch(doc, branch)
+            if not mine:
+                print(f"brain: warning: commit {sha} on `{branch}` has no claim; "
+                      "not recorded in the brain", file=sys.stderr)
+                return
+            # the claim whose paths best cover this commit; ties -> most recent
+            best = max(enumerate(mine), key=lambda il: (
+                sum(in_scope(p, claim_fields(il[1])["files"]) for p in changed), il[0]))[1]
+            parts = [p for p in best.split(SEP) if not p.startswith("last: ")]
+            m = ITEM_RE.match(parts[0])
+            parts[0] = f"- [{m.group(1)}-{m.group(2)}] {stamp()}"
+            parts.append(f"last: {sha} {clean(subject)[:72]}")
+            body = doc.sections["Active Work"]
+            body[body.index(best)] = SEP.join(parts)
+    except (SystemExit, Exception) as e:  # the commit already happened; only warn
+        print(f"brain: warning: post-commit update failed: {e}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- cli
 def main(argv=None):
     p = argparse.ArgumentParser(prog="brain", description=__doc__,
@@ -700,7 +736,7 @@ def main(argv=None):
     sub.add_parser("check", help="fail if over line budget").set_defaults(fn=cmd_check)
 
     for name, fn in (("hook-session-start", cmd_hook_session_start), ("hook-stop", cmd_hook_stop),
-                     ("hook-precommit", cmd_hook_precommit)):
+                     ("hook-precommit", cmd_hook_precommit), ("hook-postcommit", cmd_hook_postcommit)):
         sub.add_parser(name).set_defaults(fn=fn)
 
     a = p.parse_args(argv)
