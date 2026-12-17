@@ -323,6 +323,15 @@ class BrainTest(unittest.TestCase):
                        env={"CLAUDE_PROJECT_DIR": str(self.repo)})
         self.assertEqual(r.returncode, 2)
 
+    def test_claim_rejects_agent_branch_mismatch(self):
+        self.sh("git", "branch", "feat/other")
+        r = self.brain("claim", "t", "--files", "a", "--agent", "feat/other", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("own worktree", r.stderr)
+        self.brain("claim", "t", "--files", "a", "--agent", "feat/other", "--branch", "feat/other")
+        r = self.brain("claim", "t2", "--files", "b", "--agent", "plain-name")
+        self.assertIn("on branch main", r.stderr)
+
     def test_precommit_blocks_when_brain_over_budget(self):
         wt = self.feature()
         self.brain("replace-section", "Snapshot", input="".join(f"- f{i}\n" for i in range(300)))

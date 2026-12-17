@@ -35,6 +35,8 @@ scripts/brain claim "build OHLCV loader" --files src/data/ tests/data/ --agent <
   `scripts/brain msg`, narrow `--files`, or use `--force` only if the overlap is deliberate and
   you've messaged the other agent.
 - Identity: `--agent` (or `BRAIN_AGENT`), default = your branch name. Use one agent per branch.
+- Run `scripts/brain` **from your own worktree**. Your branch is taken from your current directory,
+  and the hooks enforce rules per branch. Running it from someone else's checkout misattributes your claim.
 
 **3. Work on your own branch, in your own worktree**
 ```sh

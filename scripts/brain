@@ -344,6 +344,10 @@ def cmd_claim(a):
     files = [norm(x) for x in a.files] if a.files else []
     agent = a.agent or os.environ.get("BRAIN_AGENT") or current_branch()
     branch = a.branch or current_branch()
+    if (not a.branch and agent != branch
+            and git_ok("show-ref", "--verify", "--quiet", f"refs/heads/{agent}")):
+        raise BrainError(f"agent '{agent}' names branch '{agent}', but you're on '{branch}'. "
+                         "Run scripts/brain from your own worktree, or pass --branch.")
     with transaction(f"claim {clean(a.task)[:50]}") as (doc, _):
         conflicts = []
         for line in doc.items("Active Work"):
@@ -366,6 +370,7 @@ def cmd_claim(a):
         if files:
             line += SEP + "files: " + ", ".join(files)
         doc.add("Active Work", line)
+    print(f"brain: claimed {cid} as @{agent} on branch {branch}", file=sys.stderr)
     print(cid)
 
 
