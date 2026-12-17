@@ -2,6 +2,8 @@
 
   smc-data download --start 2010-01-01 [--end YYYY-MM-DD] [--instruments EUR_USD,...]
   smc-data build    --start 2010-01-01 [--end ...]      raw -> monthly candle parquet
+  smc-data bars     --start 2010-01-01 [--end ...]      candles -> M1..W bars, per year
+  smc-data qa       --start 2010-01-01 [--end ...]      QA report -> data/qa/
 Dates are UTC; --end is exclusive and defaults to today (only closed days are fetched).
 """
 
@@ -64,6 +66,28 @@ def cmd_build(args) -> int:
     return 0
 
 
+def _years(args) -> list[int]:
+    return list(range(args.start.year, (args.end - dt.timedelta(days=1)).year + 1))
+
+
+def cmd_bars(args) -> int:
+    from smc_ml.data import bars
+
+    for inst in args.instruments.split(","):
+        for year in _years(args):
+            log(f"{inst} {year} bars: {bars.build_year(data_dir(), inst, year, args.gran)}")
+    return 0
+
+
+def cmd_qa(args) -> int:
+    from smc_ml.data import qa_report
+
+    for inst in args.instruments.split(","):
+        summ = qa_report.run(data_dir(), inst, _years(args), args.gran)
+        log(f"{inst}: QA over {summ.height} years -> {data_dir() / 'qa' / f'{inst}_{args.gran}.md'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="smc-data", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -82,6 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     b = sub.add_parser("build", help="decode raw days into monthly parquet")
     common(b)
     b.set_defaults(fn=cmd_build)
+
+    for name, fn, text in (("bars", cmd_bars, "build M1..W bars per year"), ("qa", cmd_qa, "write QA report")):
+        sp = sub.add_parser(name, help=text)
+        common(sp)
+        sp.set_defaults(fn=fn)
 
     args = p.parse_args(argv)
     if args.end <= args.start:

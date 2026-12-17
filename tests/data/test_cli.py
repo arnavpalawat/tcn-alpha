@@ -12,3 +12,11 @@ def test_months_span():
     import datetime as dt
 
     assert list(cli._months(dt.date(2010, 11, 15), dt.date(2011, 2, 1))) == [(2010, 11), (2010, 12), (2011, 1)]
+
+
+def test_years_end_exclusive():
+    import datetime as dt
+    import types
+
+    a = types.SimpleNamespace(start=dt.date(2010, 1, 1), end=dt.date(2012, 1, 1))
+    assert cli._years(a) == [2010, 2011]
