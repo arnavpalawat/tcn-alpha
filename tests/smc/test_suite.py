@@ -132,3 +132,56 @@ def test_cli_default_out_is_under_data_dir_and_dev_only(tmp_path):
             suite.main(["--tf", "M5", "--start", start, "--end", end])
     with pytest.raises(SystemExit, match="no bars"):
         suite.main(["--tf", "M5", "--start", "2011-03-02", "--end", "2011-03-04"])
+
+
+# ----------------------------------------------------------------------------- --source candles
+
+def _write_s5(tmp_path, start=dt.datetime(2010, 3, 7, 20, 0, tzinfo=dt.timezone.utc), hours=124):
+    """Sun 20:00 UTC (2h before the EST open, 6 pip spreads) through Fri 24:00 UTC (2h after the 22:00 close)."""
+    import numpy as np
+
+    from tcn_alpha.data import candles
+    from tcn_alpha.data.bars import off_session_expr
+    n = hours * 720
+    rng = np.random.default_rng(1)
+    ts_s = pl.Series("ts", [start + dt.timedelta(seconds=5 * i) for i in range(n)], dtype=pl.Datetime("us", "UTC"))
+    mid = 1.10 + np.cumsum(rng.normal(0, 0.00002, n))
+    off = pl.DataFrame({"ts": ts_s}).select(off_session_expr())["ts"]
+    half = np.where(off.to_numpy(), 0.0003, 0.00005)  # 6 pips vs 1 pip full spread
+    cols = {"ts": ts_s}
+    for side, sgn in (("bid", -1), ("ask", 1)):
+        px = mid + sgn * half
+        cols |= {f"{side}_o": px, f"{side}_h": px + 0.00001, f"{side}_l": px - 0.00001, f"{side}_c": px}
+    df = candles.with_flags(pl.DataFrame({**cols, "volume": np.ones(n, dtype=np.int64)}))
+    path, _ = candles.month_paths(tmp_path / "data", "EUR_USD", "S5", 2010, 3)
+    path.parent.mkdir(parents=True)
+    df.write_parquet(path)
+    return df
+
+
+def test_candles_source_builds_in_session_bars_in_memory_and_runs_suite(tmp_path):
+    raw = _write_s5(tmp_path)
+    t0, t1 = dt.datetime(2010, 3, 8, tzinfo=dt.timezone.utc), dt.datetime(2010, 3, 13, tzinfo=dt.timezone.utc)
+    b = suite.load_candle_bars("EUR_USD", "M5", t0, t1, warmup_days=1)
+    assert b.height > 0 and b["ts_close"].min() == dt.datetime(2010, 3, 7, 22, 5, tzinfo=dt.timezone.utc)  # first in-session bar, not Sun 20:00
+    assert b["ts_close"].max() <= dt.datetime(2010, 3, 12, 22, 0, tzinfo=dt.timezone.utc) and b["spread_max"].max() < 0.0002  # no pre-open / post-close quotes
+    assert (raw["ask_o"] - raw["bid_o"]).max() > 0.0005
+    out = tmp_path / "run"
+    rc = suite.main(["--source", "candles", "--tf", "M5", "--start", "2010-03-08", "--end", "2010-03-13", "--warmup-days", "1",
+                     "--detectors", "swings", "sessions", "fvg", "--charts", "2", "--t1-cuts", "1", "--out", str(out)])
+    s = json.loads((out / "summary.json").read_text())
+    assert rc == 0 and s["source"] == "candles" and s["warmup_bars"] > 0 and s["bars"] > 0 and len(s["charts"]) == 2
+    assert set(s["nan_rates_raw"]) == set(s["nan_rates"]) and all(v["ok"] for v in s["t1_spot_check"].values())
+    assert pl.read_parquet(out / "events.parquet")["known_at"].min() >= t0 and pl.read_parquet(out / "features.parquet")["ts_close"].min() >= t0
+
+
+def test_candles_source_refuses_sealed_and_post_dev_windows(tmp_path):
+    from tcn_alpha.data import splits
+    _write_s5(tmp_path)
+    for start, end in (("2021-12-20", "2022-01-05"), ("2022-03-02", "2022-03-04"), ("2024-01-02", "2024-01-04")):
+        with pytest.raises(SystemExit, match="development split"):
+            suite.main(["--source", "candles", "--tf", "M5", "--start", start, "--end", end])
+    with pytest.raises(splits.HoldoutViolation):  # the guard load_candle_bars applies to candles (ts column), bypassing the CLI window check
+        splits.guard(pl.DataFrame({"ts": [dt.datetime(2024, 3, 1, tzinfo=dt.timezone.utc)]}), "development", instrument="EUR_USD", time_cols=("ts",))
+    with pytest.raises(SystemExit, match="no bars"):
+        suite.main(["--source", "candles", "--tf", "M5", "--start", "2011-03-02", "--end", "2011-03-04"])
