@@ -304,3 +304,70 @@ def test_sweep_unresolved_and_empty_are_handled():
     assert obs.height == 0 and cmp_df.height == 0 and rates.filter(pl.col("dim") == "group")["n_unresolved"][0] == 1
     ev0, up0 = _tables([])
     assert de.sweep_experiment(bars, ev0, up0, de.constant_cost(0.6), log=False)[0].height == 0
+
+
+# ------------------------------------------------------------------------------------------ displacement
+
+def disp_path(n=40_000, seed=21, cont_pips=0.0, big_p=0.04):
+    """2-pip noise; with probability big_p a 14-pip body bar (a displacement) followed by `cont_pips`/bar for 4 bars."""
+    r = np.random.default_rng(seed)
+    step = r.normal(0, 2 * PIP, n)
+    big = r.random(n) < big_p
+    big[:50] = False
+    sign = r.choice([-1, 1], n)
+    step[big] = sign[big] * 14 * PIP
+    for i in np.flatnonzero(big):
+        if i + 5 < n:
+            step[i + 1:i + 5] += sign[i] * cont_pips * PIP
+    return 1.10 + np.cumsum(step)
+
+
+def disp_events(closes):
+    from tcn_alpha.smc.core import run_detector
+    from tcn_alpha.smc.displacement import Displacement
+    b = bars_from_closes(closes, wick=0.00001)
+    return b, run_detector(Displacement("M5", m=3.0), b).events  # m=3: noise bars (2-pip sigma) never qualify
+
+
+def test_match_controls_share_stratum_and_exclude_displacements():
+    b, ev = disp_events(disp_path(8000))
+    ba = de.BarArrays.from_frame(b)
+    pos = pl.DataFrame({"known_at": b["ts_close"], "idx": np.arange(b.height)})
+    e = ev.join(pos, on="known_at")
+    d_idx, d_dir = e["idx"].to_numpy(), e["direction"].to_numpy().astype(np.int64)
+    c_idx, owner = de.match_controls(ba, d_idx, d_dir, n_controls=3, n_atr_buckets=3, seed=4)
+    assert len(c_idx) == 3 * len(np.unique(owner)) > 100
+    assert not np.isin(c_idx, d_idx).any()  # never a displacement bar
+    edges = np.quantile(ba.atr_prev[np.isfinite(ba.atr_prev)], [1 / 3, 2 / 3])
+    bk = lambda i: np.searchsorted(edges, ba.atr_prev[i], side="right")  # noqa: E731
+    o = d_idx[owner]
+    assert (ba.session[c_idx] == ba.session[o]).all()
+    assert (bk(c_idx) == bk(o)).all()
+    assert (np.sign(ba.mid_c[c_idx] - ba.mid_o[c_idx]) == d_dir[owner]).all()
+    again = de.match_controls(ba, d_idx, d_dir, n_controls=3, n_atr_buckets=3, seed=4)
+    assert (again[0] == c_idx).all() and (again[1] == owner).all()  # deterministic
+
+
+def test_displacement_planted_continuation_vs_null(tmp_path):
+    b, ev = disp_events(disp_path(cont_pips=1.0))
+    log = tmp_path / "t.jsonl"
+    obs, cmp_df, summ = de.displacement_experiment(b, ev, de.constant_cost(0.6), horizons=(4,), n_boot=300, seed=3, log_path=log)
+    r = cmp_df.filter((pl.col("session") == "all") & (pl.col("baseline") == "matched_control") & (pl.col("metric") == "gross_pips"))
+    assert r["diff"][0] > 2.5 and r["ci_lo"][0] > 0 and summ["n_unmatched"] < 0.1 * summ["n_displacement"]
+    g, n = (cmp_df.filter((pl.col("session") == "all") & (pl.col("baseline") == "zero") & (pl.col("metric") == m))["mean_a"][0]
+            for m in ("gross_pips", "net_pips"))
+    assert n == pytest.approx(g - 0.6) and n < g
+    assert len(trials.read_trials("p2_6_displacement", log_path=log)) == cmp_df.height
+    assert set(obs["kind"].unique()) == {"displacement", "control"}
+
+    b0, ev0 = disp_events(disp_path(cont_pips=0.0, seed=22))
+    _, c0, _ = de.displacement_experiment(b0, ev0, de.constant_cost(0.6), horizons=(4,), n_boot=300, seed=3, log=False)
+    r0 = c0.filter((pl.col("session") == "all") & (pl.col("baseline") == "matched_control") & (pl.col("metric") == "gross_pips"))
+    assert r0["ci_lo"][0] < 0 < r0["ci_hi"][0]
+
+
+def test_displacement_deterministic():
+    b, ev = disp_events(disp_path(10_000, cont_pips=1.0))
+    a = de.displacement_experiment(b, ev, de.constant_cost(0.6), horizons=(4,), n_boot=100, seed=3, log=False)
+    c = de.displacement_experiment(b, ev, de.constant_cost(0.6), horizons=(4,), n_boot=100, seed=3, log=False)
+    assert a[0].equals(c[0]) and a[1].equals(c[1]) and a[2] == c[2]
