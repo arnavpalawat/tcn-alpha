@@ -24,6 +24,7 @@ import datetime as dt
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from tcn_alpha.smc.core import Bar, Detector, Event, StateUpdate, Step
@@ -113,7 +114,7 @@ class LevelRegistry(Detector):
     def __init__(self, tf: str, *, pip: float = 0.0001, atr_n: int = 14, spread_col: str = "spread_mean",
                  emit_range_pips: float = 50.0, stop_zone_pips: tuple[float, float] = (5.0, 10.0),
                  placebo_spacing_pips: float = 17.0, placebo_offset_pips: float = 5.0, cross_m: int = 12,
-                 swings: Iterable[Event] | SwingPivots | None = None) -> None:
+                 swings: Iterable[Event] | SwingPivots | Literal["own"] | None = None, n_int: int = 3, n_ext: int = 15) -> None:
         super().__init__(tf)
         self.pip, self.spread_col, self.emit_range = pip, spread_col, emit_range_pips * pip
         self.stop_zone = stop_zone_pips
@@ -132,7 +133,14 @@ class LevelRegistry(Detector):
         self._swing = _SwingFeed()
         self._swing_src: SwingPivots | None = None
         self._swing_seen: set[str] = set()
-        if isinstance(swings, SwingPivots):
+        self._own_swings = isinstance(swings, str)
+        if self._own_swings:
+            # swings="own": the registry builds and steps its own SwingPivots (same bar, BEFORE _emit_swings), so a swing
+            # level is released on exactly the pivot's confirmation bar with no external lockstep to get wrong.
+            if swings != "own":
+                raise ValueError(f"swings must be events, a SwingPivots, 'own' or None, got {swings!r}")
+            self._swing_src = SwingPivots(tf, n_int=n_int, n_ext=n_ext, atr_n=atr_n)
+        elif isinstance(swings, SwingPivots):
             self._swing_src = swings
         elif swings is not None:
             self._swing.events = sorted((e for e in swings if e.type in ("swing_high", "swing_low")), key=lambda e: e.known_at)
@@ -276,6 +284,8 @@ class LevelRegistry(Detector):
             updates.append(StateUpdate(eid, ts, {"swept_at": ts, "swept_kind": "breach"}))
 
         # 2. new levels (known at this bar's close)
+        if self._own_swings:
+            self._swing_src.update(bar)
         running = self._periods(events, ts, bar)
         self._emit_grids(events, ts, close)
         self._emit_swings(events, ts)

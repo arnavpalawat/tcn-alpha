@@ -3,6 +3,7 @@ import math
 from zoneinfo import ZoneInfo
 
 import polars as pl
+import pytest
 
 from tcn_alpha.smc.core import run_detector
 from tcn_alpha.smc.registry import GROUPS, LevelRegistry
@@ -206,3 +207,17 @@ def test_swing_instance_matches_list():
     b = run_detector(reg(swings=swing_events(bars)), bars)
     key = lambda r: sorted((e.known_at, e.price) for s in r.steps for e in s.events if e.attrs["group"] == "swing")
     assert key(a) == key(b) and len(key(a)) > 5
+
+
+def test_own_swings_released_at_pivot_known_at_and_contract():
+    bars = random_bars(400, seed=5)
+    res = run_detector(reg(swings="own"), bars)
+    got = sorted((e.known_at, e.price, e.attrs["scale"]) for s in res.steps for e in s.events if e.attrs["group"] == "swing")
+    ref = sorted((e.known_at, e.price, e.attrs["scale"]) for e in swing_events(bars))  # standalone SwingPivots
+    assert got == ref and len(got) > 10
+    assert all(e.known_at == e.anchor_at + dt.timedelta(minutes=5 * (3 if e.attrs["scale"] == "int" else 15))
+               for s in res.steps for e in s.events if e.attrs["group"] == "swing")
+    assert res.features["reg_swing_bsl_dist_pips"].drop_nans().len() > 0
+    assert_detector_contract(lambda: reg(swings="own"), n_trials=8)
+    with pytest.raises(ValueError):
+        reg(swings="nope")
