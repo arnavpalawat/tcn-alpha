@@ -242,3 +242,106 @@ def test_log_path_is_required_so_the_real_trial_log_is_never_implicit():
     bars, f, c = make_market(seed=0)
     with pytest.raises(TypeError):
         pm.run_premise_test(c, f, bars)  # type: ignore[call-arg]
+
+
+# ----------------------------------------------------------------------------- zones vs matched random zones
+
+from tcn_alpha.smc.testing import make_bars  # noqa: E402
+
+ZC = pm.ZoneConfig(max_wait_bars=10, horizon_bars=10, rr=1.0, buffer_pips=0.5, n_boot=300)
+
+
+def _arrays(ohlc, spread=0.0002):
+    b = make_bars(ohlc, start=START, minutes=60, spread=spread)
+    return b, {c: b[c].to_numpy().astype(float) for c in pm._BAR_COLS}
+
+
+LONG = (1, 1.1000, 1.0990)  # direction, top, bottom -> entry 1.1000, stop 1.09895, target 1.10105 (risk 10.5 pips)
+PRE = [(1.1010, 1.1012, 1.1005, 1.1006), (1.1006, 1.1006, 1.0998, 1.1002)]  # decision bar 0 = first tuple; fill on bar 1
+
+
+def _long(tail, cfg=ZC, pre=PRE):
+    _, a = _arrays([(1.1020, 1.1022, 1.1015, 1.1016), *pre, *tail])
+    return pm.evaluate_zone(a, 0, *LONG, cfg)
+
+
+def test_zone_long_target_stop_tie_and_unfilled_on_the_executable_side():
+    up = (1.1002, 1.1015, 1.1001, 1.1012)
+    dn = (1.1002, 1.1003, 1.0985, 1.0990)
+    assert _long([up]) == (True, True, True, pytest.approx(1.0))  # exit at the target; fill at the limit price
+    assert _long([dn]) == (True, True, False, pytest.approx(-1.0))
+    assert _long([(1.1002, 1.1015, 1.0985, 1.1000)])[2:] == (False, pytest.approx(-1.0))  # stop and target in one bar: stop first
+    cost = _long([up], pm.ZoneConfig(**{**ZC.__dict__, "cost_pips": 0.5}))
+    assert cost[3] == pytest.approx(1.0 - 0.5 / 10.5)  # extra cost in R terms
+    assert _long([up], pre=[PRE[0]] + [(1.1010, 1.1012, 1.1005, 1.1006)])[:2] == (False, False)  # never touched: unfilled
+    # spread decides the fill: mid low 1.1000 touches only if ask low (mid + 1 pip) <= 1.1000, i.e. NOT with a 2-pip spread
+    assert _long([up], pre=[PRE[0], (1.1006, 1.1006, 1.1000, 1.1002)])[0] is False
+
+
+def test_zone_target_is_not_credited_on_the_fill_bar_and_gaps_exit_at_the_open():
+    spike = (1.1006, 1.1016, 1.0998, 1.1012)  # fills AND would touch the target on the same bar: stop side only
+    assert _long([], pre=[PRE[0], spike], cfg=pm.ZoneConfig(**{**ZC.__dict__, "horizon_bars": 1}))[:2] == (True, False)  # censored at data end
+    gap_dn = (1.0970, 1.0975, 1.0960, 1.0965)
+    assert _long([gap_dn])[3] == pytest.approx((1.0970 - 0.0001 - 1.1000) / 0.00105)  # exits at the BID open, worse than the stop
+    assert _long([(1.1002, 1.1003, 1.1001, 1.1002)] * 12)[1:3] == (True, False)  # time exit at the bid close, not a target
+
+
+def test_zone_short_mirror_uses_bid_fill_and_ask_exits():
+    _, a2 = _arrays([(1.0980, 1.0982, 1.0975, 1.0976), (1.0990, 1.1003, 1.0988, 1.0995), (1.0990, 1.0992, 1.0970, 1.0975)])
+    assert pm.evaluate_zone(a2, 0, -1, 1.1010, 1.1000, ZC) == (True, True, True, pytest.approx(1.0))
+
+
+def test_placebo_zone_keeps_height_direction_and_distance():
+    for d, top, bot, price in ((1, 1.1000, 1.0990, 1.1010), (-1, 1.1030, 1.1020, 1.1010)):
+        dist = (price - top) if d > 0 else (bot - price)
+        t2, b2 = pm.placebo_zone(d, top - bot, dist, 1.2000)
+        assert t2 - b2 == pytest.approx(top - bot)
+        assert ((1.2000 - t2) if d > 0 else (b2 - 1.2000)) == pytest.approx(dist)
+
+
+def _walk(seed, n=5000, every=100, inject=False):
+    """Random-walk hourly bars; a long zone below price every `every` bars. inject=True rewrites the next bars so
+    price dips into the zone and rallies (a planted reaction)."""
+    rng = np.random.default_rng(seed)
+    steps = rng.standard_normal(n) * 0.0008
+    zi = np.arange(300, n - 20, every)
+    if inject:
+        for i in zi:
+            steps[i + 1: i + 9] = [-0.0001, -0.0001, -0.00015, 0.0005, 0.0005, 0.0005, 0.0005, 0.0005]
+    c = 1.1 + np.cumsum(steps)
+    o = np.r_[1.1, c[:-1]]
+    w = rng.random((n, 2)) * 0.00005
+    ohlc = list(zip(o, np.maximum(o, c) + w[:, 0], np.minimum(o, c) - w[:, 1], c))
+    bars = make_bars(ohlc, start=START, minutes=60, spread=0.0001)
+    top = c[zi] - 0.0003
+    zones = pl.DataFrame({"zone_id": [f"z{i}" for i in zi], "kind": "fvg", "known_at": bars["ts_close"].gather(zi), "direction": 1, "top": top, "bottom": top - 0.0002})
+    return bars, zones
+
+
+def test_planted_reaction_zones_beat_matched_random_zones():
+    bars, zones = _walk(0, inject=True)
+    out = pm.zone_vs_random(zones, bars, config=ZC)["all"]
+    assert out["real"]["hit_rate"] > 0.9 and out["real"]["mean_R"] > 0.5
+    for m in ("hit_rate", "mean_R"):
+        assert out["paired"][m]["lo"] > 0, m
+    assert out["placebo"]["n"] == 5 * out["real"]["n"]  # n_match placebo zones per real zone
+
+
+def test_zones_without_a_reaction_are_indistinguishable_from_matched_random_zones():
+    """No-signal control. Zone-level CIs are optimistic (zones share placebo bars and overlap in time: ~13% of null seeds
+    exclude 0 vs 5% nominal over 30 seeds, measured), so the check is on the pooled bias and the rejection rate."""
+    outs = [pm.zone_vs_random(*reversed(_walk(s)), config=ZC)["all"]["paired"] for s in range(30)]
+    for m, tol in (("hit_rate", 0.03), ("mean_R", 0.06)):
+        assert abs(np.mean([o[m]["delta"] for o in outs])) < tol, m  # no systematic bias between real and placebo zones
+        assert sum(o[m]["lo"] > 0 for o in outs) <= 6, m  # and no systematic "zones win" finding
+    assert abs(np.mean([o["fill_rate"]["delta"] for o in outs])) < 0.03
+
+
+def test_zone_run_is_deterministic_and_matched_bars_exclude_zone_bars():
+    bars, zones = _walk(1)
+    a, b = (pm.zone_vs_random(zones, bars, config=ZC) for _ in range(2))
+    assert a == b
+    assert pm.zone_vs_random(zones, bars, config=pm.ZoneConfig(**{**ZC.__dict__, "seed": 3})) != a
+    ev = pl.DataFrame({"event_id": ["a", "b", "c"], "type": ["fvg", "swing_high", "order_block"], "direction": [1, 1, -1],
+                       "known_at": [START] * 3, "top": [2.0, None, 3.0], "bottom": [1.0, None, 2.0]})
+    assert pm.zones_from_events(ev)["zone_id"].to_list() == ["a", "c"]

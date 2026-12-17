@@ -438,3 +438,166 @@ def run_premise_test(candidates: pl.DataFrame, features: pl.DataFrame, bars: pl.
         comp["concepts_vs_placebo"]["p_rank"] = float((1 + worse_or_equal.sum()) / (len(pstats) + 1))
         res["comparisons"][head] = comp
     return res
+
+
+# ----------------------------------------------------------------------------- FVG / OB vs matched random zones (spec §10 exp 5)
+
+@dataclass(frozen=True)
+class ZoneConfig:
+    """Explicit rules of the zone-reaction target (research/smc/03 §15: state horizon, barriers, ties, censoring)."""
+
+    max_wait_bars: int = 48  # the limit order rests this many bars after known_at; unfilled -> not filled (reported)
+    horizon_bars: int = 48  # bars held after the fill bar (the fill bar is bar 0); then exit at the executable close
+    rr: float = 1.0  # target = rr * (entry - stop)
+    buffer_pips: float = 0.5  # stop sits this far beyond the distal edge
+    cost_pips: float = 0.0  # EXTRA round-turn commission/slippage; the spread is already in the bid/ask prices
+    n_match: int = 5  # placebo zones per real zone
+    match_window: dt.timedelta = dt.timedelta(days=7)  # placebo bar within +- this of the real zone's known_at
+    atr_n: int = 14
+    pip: float = 1e-4
+    n_boot: int = 2000
+    alpha: float = 0.05
+    seed: int = 0
+
+
+_BAR_COLS = ("bid_o", "bid_h", "bid_l", "bid_c", "ask_o", "ask_h", "ask_l", "ask_c", "mid_c")
+
+
+def evaluate_zone(a: dict[str, np.ndarray], i0: int, direction: int, top: float, bottom: float, cfg: ZoneConfig) -> tuple[bool, bool, bool, float]:
+    """One resting limit order at the zone's proximal edge, decided at bar i0 (orders act from i0+1).
+    -> (filled, resolved, hit_tp, ret_R). Long: buy limit at `top`, fills when ASK low <= top (at min(top, ask open)),
+    stop = bottom - buffer, exits on the BID side. Short mirrors on the other side (fill on BID high, exits on ASK).
+    Barriers: stop first when stop and target share a bar; the target is not credited on the fill bar (intra-bar order
+    unknown), the stop is; a gap through a barrier exits at the open. Unresolved = vertical barrier past the data end.
+    ret_R = (exit - fill - cost) / (fill - stop), signed for direction."""
+    n = len(a["mid_c"])
+    buf, long_ = cfg.buffer_pips * cfg.pip, direction > 0
+    if long_:
+        edge, stop = top, bottom - buf
+        tp = edge + cfg.rr * (edge - stop)
+        enter, ex_lo, ex_hi, ex_o, ex_c = a["ask_l"], a["bid_l"], a["bid_h"], a["bid_o"], a["bid_c"]
+    else:
+        edge, stop = bottom, top + buf
+        tp = edge - cfg.rr * (stop - edge)
+        enter, ex_lo, ex_hi, ex_o, ex_c = a["bid_h"], a["ask_h"], a["ask_l"], a["ask_o"], a["ask_c"]
+    s = i0 + 1
+    if s >= n:
+        return False, False, False, float("nan")
+    w = enter[s: s + cfg.max_wait_bars]
+    touch = (w <= edge) if long_ else (w >= edge)
+    if not touch.any():
+        return False, False, False, float("nan")
+    j = s + int(np.argmax(touch))
+    fill = min(edge, a["ask_o"][j]) if long_ else max(edge, a["bid_o"][j])
+    risk = (fill - stop) if long_ else (stop - fill)
+    if risk <= 0:
+        return True, False, False, float("nan")
+    end = min(j + cfg.horizon_bars, n - 1)
+    seg = slice(j, end + 1)
+    stop_hit = (ex_lo[seg] <= stop) if long_ else (ex_lo[seg] >= stop)  # long: bid low <= stop; short: ask high >= stop
+    tp_hit = (ex_hi[seg] >= tp) if long_ else (ex_hi[seg] <= tp)
+    tp_hit[0] = False  # no target credit on the fill bar
+    sb = int(np.argmax(stop_hit)) if stop_hit.any() else None
+    tb = int(np.argmax(tp_hit)) if tp_hit.any() else None
+    sign = 1.0 if long_ else -1.0
+    if sb is not None and (tb is None or sb <= tb):
+        o = ex_o[j + sb]
+        exit_px = min(stop, o) if long_ else max(stop, o)
+        hit = False
+    elif tb is not None:
+        o = ex_o[j + tb]
+        exit_px = max(tp, o) if long_ else min(tp, o)
+        hit = True
+    elif j + cfg.horizon_bars <= n - 1:
+        exit_px, hit = ex_c[j + cfg.horizon_bars], False
+    else:
+        return True, False, False, float("nan")  # censored by the end of the data
+    return True, True, hit, float((sign * (exit_px - fill) - cfg.cost_pips * cfg.pip) / risk)
+
+
+def _ny_bin(ts: pl.Series) -> np.ndarray:
+    h = ts.cast(_US).dt.convert_time_zone("America/New_York").dt.hour().to_numpy()
+    return np.select([(h >= 20) | (h < 2), (h >= 2) & (h < 8), (h >= 8) & (h < 17)], [0, 1, 2], 3)
+
+
+def placebo_zone(direction: int, height: float, distance: float, price: float) -> tuple[float, float]:
+    """(top, bottom) of a random zone with the real zone's height, direction and signed distance from `price`
+    (long: zone below price, distance = price - top; short: zone above, distance = bottom - price)."""
+    if direction > 0:
+        top = price - distance
+        return top, top - height
+    bottom = price + distance
+    return bottom + height, bottom
+
+
+def zones_from_events(events: pl.DataFrame, kinds: Sequence[str] = ("fvg", "order_block")) -> pl.DataFrame:
+    """Zone table (zone_id, kind, known_at, direction, top, bottom) from suite events; known_at is the only time used."""
+    z = events.filter(pl.col("type").is_in(list(kinds)) & pl.col("top").is_not_null() & (pl.col("direction") != 0))
+    return z.select(zone_id="event_id", kind="type", known_at="known_at", direction="direction", top="top", bottom="bottom")
+
+
+def zone_vs_random(zones: pl.DataFrame, bars: pl.DataFrame, *, config: ZoneConfig | None = None) -> dict:
+    """Real zones vs placebo zones matched on height, direction, distance from the decision-bar mid, session and
+    time (+- `match_window`) and on ATR (the closest-ATR 4*n_match eligible bars, then n_match drawn at random),
+    evaluated with identical rules (`evaluate_zone`). Placebo bars exclude every real zone's decision bar.
+    Result: pooled real/placebo fill, hit and mean net R, and per-zone paired differences (real - placebo) with
+    zone-level bootstrap CIs (zones overlap in time, so these CIs are optimistic), for all kinds and per kind."""
+    cfg = config or ZoneConfig()
+    a = {c: bars[c].to_numpy().astype(float) for c in _BAR_COLS}
+    ts = bars[TS].cast(_US).dt.epoch("us").to_numpy()
+    atr = _atr(bars, cfg.atr_n)
+    sbin = _ny_bin(bars[TS])
+    z = zones.sort("known_at", maintain_order=True)
+    i0s = asof_index(z["known_at"], ts)
+    ok = (i0s >= 0) & (i0s < len(ts) - 1)
+    forbidden = np.zeros(len(ts), bool)
+    forbidden[i0s[ok]] = True
+    win = int(cfg.match_window.total_seconds() * 1e6)
+    kinds, dirs = z["kind"].to_list(), z["direction"].to_numpy()
+    tops, bots = z["top"].to_numpy().astype(float), z["bottom"].to_numpy().astype(float)
+    rows = []
+    for zi, i0 in enumerate(i0s):
+        if not ok[zi] or not np.isfinite(atr[i0]):
+            continue
+        d = int(dirs[zi])
+        h = tops[zi] - bots[zi]
+        dist = (a["mid_c"][i0] - tops[zi]) if d > 0 else (bots[zi] - a["mid_c"][i0])
+        pool = np.flatnonzero((np.abs(ts - ts[i0]) <= win) & (sbin == sbin[i0]) & ~forbidden & np.isfinite(atr))
+        pool = pool[pool < len(ts) - 1]
+        real = evaluate_zone(a, int(i0), d, tops[zi], bots[zi], cfg)
+        if pool.size == 0:
+            rows.append((kinds[zi], real, []))
+            continue
+        rng = np.random.default_rng([cfg.seed, zi])
+        near = pool[np.argsort(np.abs(atr[pool] - atr[i0]), kind="stable")[: cfg.n_match * 4]]
+        pick = rng.choice(near, size=cfg.n_match, replace=near.size < cfg.n_match)
+        outs = [evaluate_zone(a, int(p), d, *placebo_zone(d, h, dist, a["mid_c"][p]), cfg) for p in pick]
+        rows.append((kinds[zi], real, outs))
+    brng = np.random.default_rng(cfg.seed + 1)
+    res = {"config": {"max_wait_bars": cfg.max_wait_bars, "horizon_bars": cfg.horizon_bars, "rr": cfg.rr, "buffer_pips": cfg.buffer_pips,
+                      "cost_pips": cfg.cost_pips, "n_match": cfg.n_match, "seed": cfg.seed},
+           "n_zones": z.height, "n_evaluated": len(rows)}
+    for name in ("all", *sorted(set(kinds))):
+        sel = [r for r in rows if name == "all" or r[0] == name]
+        res[name] = _zone_summary(sel, brng, cfg)
+    return res
+
+
+def _zone_summary(rows: list, rng: np.random.Generator, cfg: ZoneConfig) -> dict:
+    def pooled(outs: list) -> dict:
+        o = np.array(outs, float).reshape(-1, 4)
+        fill, res_, hit, r = o[:, 0] > 0, o[:, 1] > 0, o[:, 2] > 0, o[:, 3]
+        return {"n": int(len(o)), "fill_rate": _num(fill.mean()) if len(o) else None, "n_resolved": int(res_.sum()),
+                "hit_rate": _num(hit[res_].mean()) if res_.any() else None, "mean_R": _num(r[res_].mean()) if res_.any() else None}
+
+    real = pooled([r[1] for r in rows])
+    plc = pooled([o for r in rows for o in r[2]])
+    d_fill, d_hit, d_r = [], [], []
+    for _, re, ps in rows:
+        pr = [p for p in ps if p[1]]
+        d_fill.append(float(re[0]) - float(np.mean([p[0] for p in ps])) if ps else np.nan)
+        if re[1] and pr:
+            d_hit.append(float(re[2]) - float(np.mean([p[2] for p in pr])))
+            d_r.append(re[3] - float(np.mean([p[3] for p in pr])))
+    boot = lambda x: paired_bootstrap(np.array(x, float), rng, cfg.n_boot, cfg.alpha)  # noqa: E731
+    return {"real": real, "placebo": plc, "paired": {"fill_rate": boot(d_fill), "hit_rate": boot(d_hit), "mean_R": boot(d_r)}}
