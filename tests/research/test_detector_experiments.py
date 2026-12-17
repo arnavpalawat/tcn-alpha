@@ -255,3 +255,52 @@ def test_detector_series_class_counts():
     counts = t.group_by("resolved_class").len().sort("resolved_class")
     got = dict(zip(counts["resolved_class"], counts["len"]))
     assert got == {"wick_sweep": 2, "failed_breakout": 1, "held_breakout": 1}, got
+
+
+def planted_reversal_case(n_real=150, n_plc=150, rev_pips=1.0, seed=5, bars_n=6000):
+    """Noise bars; after each REAL wick-sweep resolution bar the path reverses `rev_pips`/bar for 6 bars against the breach
+    direction. Placebo sweeps get no reversal. Returns bars, events, updates."""
+    r = np.random.default_rng(seed)
+    step = r.normal(0, 2 * PIP, bars_n)
+    pos = np.sort(r.choice(np.arange(50, bars_n - 50, 12), n_real + n_plc, replace=False))
+    kind = r.permutation(["real"] * n_real + ["placebo"] * n_plc)
+    dirs = r.choice([-1, 1], len(pos))
+    for p_, k, d in zip(pos, kind, dirs):
+        if k == "real":
+            step[p_ + 1:p_ + 7] += -d * rev_pips * PIP
+    bars = bars_from_closes(1.10 + np.cumsum(step))
+    specs = [(f"s{i}", int(p_), int(d), {"level_type": "pdh" if k == "real" else "placebo",
+                                          "group": "pd" if k == "real" else "placebo", "penetration_atr": 0.3},
+              "wick_sweep", int(p_)) for i, (p_, k, d) in enumerate(zip(pos, kind, dirs))]
+    return (bars, *_tables(specs))
+
+
+def test_sweep_forward_return_planted_reversal_beats_placebo(tmp_path):
+    bars, ev, up = planted_reversal_case()
+    log = tmp_path / "t.jsonl"
+    rates, obs, cmp_df = de.sweep_experiment(bars, ev, up, de.constant_cost(0.6), horizons=(6,), n_boot=300, seed=2, log_path=log)
+    r = cmp_df.filter((pl.col("class") == "wick_sweep") & (pl.col("group") == "real_all") & (pl.col("baseline") == "placebo")
+                      & (pl.col("metric") == "gross_pips"))
+    assert r.height == 1 and r["diff"][0] > 3.0 and r["ci_lo"][0] > 0
+    z = cmp_df.filter((pl.col("class") == "wick_sweep") & (pl.col("group") == "pd") & (pl.col("baseline") == "zero"))
+    g, n = (z.filter(pl.col("metric") == m)["mean_a"][0] for m in ("gross_pips", "net_pips"))
+    assert n == pytest.approx(g - 0.6) and n < g
+    assert obs["event_id"].n_unique() == 300
+    assert len(trials.read_trials("p2_6_sweep_outcomes", log_path=log)) == cmp_df.height
+    assert rates.filter(pl.col("dim") == "group")["n"].sum() == 300
+
+
+def test_sweep_no_reversal_means_no_difference():
+    bars, ev, up = planted_reversal_case(rev_pips=0.0, seed=6)
+    _, _, cmp_df = de.sweep_experiment(bars, ev, up, de.constant_cost(0.6), horizons=(6,), n_boot=300, seed=2, log=False)
+    r = cmp_df.filter((pl.col("group") == "real_all") & (pl.col("baseline") == "placebo") & (pl.col("metric") == "gross_pips"))
+    assert r["ci_lo"][0] < 0 < r["ci_hi"][0]
+
+
+def test_sweep_unresolved_and_empty_are_handled():
+    bars = bars_from_closes(flat_noise_path(200))
+    ev, up = _tables([("u", 100, 1, {"level_type": "pdh", "group": "pd", "penetration_atr": 0.3}, None, None)])
+    rates, obs, cmp_df = de.sweep_experiment(bars, ev, up, de.constant_cost(0.6), horizons=(3,), n_boot=50, log=False)
+    assert obs.height == 0 and cmp_df.height == 0 and rates.filter(pl.col("dim") == "group")["n_unresolved"][0] == 1
+    ev0, up0 = _tables([])
+    assert de.sweep_experiment(bars, ev0, up0, de.constant_cost(0.6), log=False)[0].height == 0
