@@ -63,10 +63,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from smc_ml.smc.core import Bar, Detector, Event, Step
-from smc_ml.smc.displacement import Displacement
-from smc_ml.smc.indicators import ATR
-from smc_ml.smc.swings import SwingPivots
+from tcn_alpha.smc.core import Bar, Detector, Event, Step
+from tcn_alpha.smc.displacement import Displacement
+from tcn_alpha.smc.indicators import ATR
+from tcn_alpha.smc.swings import SwingPivots
 
 _NAN = math.nan
 

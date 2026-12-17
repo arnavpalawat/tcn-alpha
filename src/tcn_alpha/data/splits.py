@@ -11,7 +11,7 @@ Usage contract for loaders
 - `purpose` is one of PURPOSES. "evaluation" is EURUSD-only; "pretrain" may also use
   GBPUSD / USDJPY (concept-layer pretraining only).
 - Sealed access: `token = unseal("why", config)`; pass `token=` to the loader. Every
-  unseal is logged (logger `smc_ml.splits`) and appended to `UNSEAL_LOG`.
+  unseal is logged (logger `tcn_alpha.splits`) and appended to `UNSEAL_LOG`.
 - Intervals (labels with a horizon end) must be guarded on their END too: pass
   `time_cols=("t0", "t1")` so a label that reaches into sealed dates is blocked.
 """
@@ -26,10 +26,10 @@ from pathlib import Path
 
 import polars as pl
 
-from smc_ml import config
-from smc_ml.data import bars
+from tcn_alpha import config
+from tcn_alpha.data import bars
 
-log = logging.getLogger("smc_ml.splits")
+log = logging.getLogger("tcn_alpha.splits")
 UTC = dt.timezone.utc
 
 PURPOSES = ("development", "validation", "evaluation", "pretrain", "holdout")

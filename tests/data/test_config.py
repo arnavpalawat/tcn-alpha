@@ -2,11 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from smc_ml import config
+from tcn_alpha import config
 
 
 def test_repo_root_plain_checkout(tmp_path, monkeypatch):
-    monkeypatch.delenv("SMC_ML_ROOT", raising=False)
+    monkeypatch.delenv("TCN_ALPHA_ROOT", raising=False)
     (tmp_path / ".git").mkdir()
     sub = tmp_path / "src" / "pkg"
     sub.mkdir(parents=True)
@@ -14,7 +14,7 @@ def test_repo_root_plain_checkout(tmp_path, monkeypatch):
 
 
 def test_repo_root_from_worktree_points_at_main_checkout(tmp_path, monkeypatch):
-    monkeypatch.delenv("SMC_ML_ROOT", raising=False)
+    monkeypatch.delenv("TCN_ALPHA_ROOT", raising=False)
     main = tmp_path / "main"
     wt_meta = main / ".git" / "worktrees" / "data"
     wt_meta.mkdir(parents=True)
@@ -26,7 +26,7 @@ def test_repo_root_from_worktree_points_at_main_checkout(tmp_path, monkeypatch):
 
 
 def test_data_dir_override(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMC_ML_DATA", str(tmp_path))
+    monkeypatch.setenv("TCN_ALPHA_DATA", str(tmp_path))
     assert config.data_dir() == tmp_path.resolve()
 
 

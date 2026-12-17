@@ -21,7 +21,7 @@ from typing import Any
 
 import polars as pl
 
-Bar = Mapping[str, Any]  # one row of the bars layer (smc_ml.data.bars schema), keyed by column name
+Bar = Mapping[str, Any]  # one row of the bars layer (tcn_alpha.data.bars schema), keyed by column name
 DIRECTIONS = (-1, 0, 1)  # spec: +1/-1. 0 = non-directional event (levels, sessions)
 
 

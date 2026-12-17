@@ -14,7 +14,7 @@ Conventions chosen where the spec is open
   >= that instant and within one bar length of it (so gaps never produce a late "open"). Distances (close
   minus open) use mid_c and exist from that bar's close onward; before that, NaN. Coarse TFs: an H1 bar
   opening 09:00 serves as the 08:30 open (30 min late, within one bar length); document-level approximation.
-- ATR is ATR[t-1] (Wilder 14, smc_ml.smc.indicators); NaN during warmup. pip is a parameter (EURUSD 0.0001).
+- ATR is ATR[t-1] (Wilder 14, tcn_alpha.smc.indicators); NaN during warmup. pip is a parameter (EURUSD 0.0001).
 - DST-gap flag: US (America/New_York) and UK (Europe/London) DST status differ at t (about 2-3 weeks in
   March and 1 week in Oct/Nov).
 - London fix window: 15:55-16:05 Europe/London, inclusive. Month-end flag: the London date is the last weekday
@@ -22,7 +22,7 @@ Conventions chosen where the spec is open
 - Rollover `in_rollover`: NY minutes [17:00 - rollover_before, 17:00 + rollover_after] inclusive, defaults 5/10.
 - Missing numeric values are NaN (not None) so batch frames infer a float dtype from the first row. Flags are 0/1 ints.
 - News: scheduled events feed "min to next"; any event (scheduled or not) feeds "min since". Same semantics
-  as smc_ml.data.news.features (tests cross-check them); implemented with bisect so per-bar cost is O(log n).
+  as tcn_alpha.data.news.features (tests cross-check them); implemented with bisect so per-bar cost is O(log n).
   Blackout tiers (`news_tiers`: event name -> (minutes_before, minutes_after), "*" = default) are placeholders
   until calibrated from S5 spreads; unscheduled events only ever blackout AFTER they happen.
 - Event `asian_range` (direction 0): top/bottom = high/low of mid over the 20:00-00:00 NY window, known at the
@@ -39,8 +39,8 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from smc_ml.smc.core import Bar, Detector, Event, Step
-from smc_ml.smc.indicators import ATR
+from tcn_alpha.smc.core import Bar, Detector, Event, Step
+from tcn_alpha.smc.indicators import ATR
 
 NY = ZoneInfo("America/New_York")
 LON = ZoneInfo("Europe/London")

@@ -4,8 +4,8 @@ import logging
 import polars as pl
 import pytest
 
-from smc_ml.data import splits
-from smc_ml.data.splits import HoldoutViolation, SplitConfig, guard, load_bars, unseal
+from tcn_alpha.data import splits
+from tcn_alpha.data.splits import HoldoutViolation, SplitConfig, guard, load_bars, unseal
 
 UTC = dt.timezone.utc
 
@@ -57,7 +57,7 @@ def test_interval_end_crossing_into_sealed_is_blocked():
 
 def test_token_unseals_and_is_logged(caplog):
     n = len(splits.UNSEAL_LOG)
-    with caplog.at_level(logging.WARNING, logger="smc_ml.splits"):
+    with caplog.at_level(logging.WARNING, logger="tcn_alpha.splits"):
         tok = unseal("final holdout test", S)
     assert len(splits.UNSEAL_LOG) == n + 1 and "final holdout test" in caplog.text
     guard(frame(u(2006, 1, 1)), "holdout", instrument="EUR_USD", token=tok, split=S)

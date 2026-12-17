@@ -3,7 +3,7 @@ import datetime as dt
 import polars as pl
 import pytest
 
-from smc_ml.viz import EXAMPLE_D11, build_figure, render
+from tcn_alpha.viz import EXAMPLE_D11, build_figure, render
 
 UTC = dt.timezone.utc
 START = dt.datetime(2026, 3, 9, tzinfo=UTC)

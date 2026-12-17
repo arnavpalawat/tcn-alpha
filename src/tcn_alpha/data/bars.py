@@ -21,7 +21,7 @@ from pathlib import Path
 
 import polars as pl
 
-from smc_ml.data import candles
+from tcn_alpha.data import candles
 
 NY = "America/New_York"
 UTC_TF = {"M1": "1m", "M5": "5m", "M15": "15m", "H1": "1h"}

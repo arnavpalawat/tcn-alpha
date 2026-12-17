@@ -3,7 +3,7 @@ import datetime as dt
 import polars as pl
 import pytest
 
-from smc_ml.data import news
+from tcn_alpha.data import news
 
 UTC = dt.timezone.utc
 HDR = "event,date,time_local,tz,scheduled,time_source,source_url\n"

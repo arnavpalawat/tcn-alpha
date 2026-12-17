@@ -18,7 +18,7 @@ from pathlib import Path
 
 import polars as pl
 
-from smc_ml.data import raw
+from tcn_alpha.data import raw
 
 PRICE_COLS = [f"{side}_{k}" for side in ("bid", "ask") for k in "ohlc"]
 SCHEMA = {"ts": pl.Datetime("us", "UTC"), **{c: pl.Float64 for c in PRICE_COLS}, "volume": pl.Int64}

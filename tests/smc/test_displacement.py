@@ -2,9 +2,9 @@ import math
 
 import pytest
 
-from smc_ml.smc.core import run_detector
-from smc_ml.smc.displacement import Displacement
-from smc_ml.smc.testing import assert_detector_contract, make_bars, random_bars
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.displacement import Displacement
+from tcn_alpha.smc.testing import assert_detector_contract, make_bars, random_bars
 
 BASE = [(1.1000, 1.1005, 1.0995, 1.1000)] * 14  # TR = 0.0010 every bar -> ATR(14) = 0.0010 after bar 14
 

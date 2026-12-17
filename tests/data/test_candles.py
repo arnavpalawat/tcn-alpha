@@ -3,7 +3,7 @@ import json
 
 import polars as pl
 
-from smc_ml.data import candles, raw
+from tcn_alpha.data import candles, raw
 
 T0 = 1262563200  # 2010-01-04 00:00 UTC
 

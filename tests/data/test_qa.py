@@ -2,7 +2,7 @@ import datetime as dt
 
 import polars as pl
 
-from smc_ml.data import candles, qa
+from tcn_alpha.data import candles, qa
 
 UTC = dt.timezone.utc
 

@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from smc_ml.config import data_dir
+from tcn_alpha.config import data_dir
 
 SCHEMA_VERSION = 1
 

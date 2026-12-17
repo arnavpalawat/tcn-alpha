@@ -17,8 +17,8 @@ import plotly.graph_objects as go
 import polars as pl
 from plotly.subplots import make_subplots
 
-from smc_ml.viz.events import LEVEL_TYPES, Item, parse_events, to_utc
-from smc_ml.viz.sessions import Window, intervals
+from tcn_alpha.viz.events import LEVEL_TYPES, Item, parse_events, to_utc
+from tcn_alpha.viz.sessions import Window, intervals
 
 COLORS = {1: "#1f77b4", -1: "#e8590c", 0: "#6b7280"}  # blue = bullish (+1), orange = bearish (-1)
 FILL = {1: "rgba(31,119,180,0.18)", -1: "rgba(232,89,12,0.18)", 0: "rgba(107,114,128,0.18)"}

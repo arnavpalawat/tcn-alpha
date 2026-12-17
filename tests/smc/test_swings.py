@@ -2,9 +2,9 @@ import math
 
 import pytest
 
-from smc_ml.smc.core import run_detector
-from smc_ml.smc.swings import SwingPivots
-from smc_ml.smc.testing import T0, assert_detector_contract, make_bars, random_bars
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.swings import SwingPivots
+from tcn_alpha.smc.testing import T0, assert_detector_contract, make_bars, random_bars
 
 
 def bars_from(highs, lows):
@@ -113,7 +113,7 @@ def test_features_hand_checked():
     assert f["swing_int_bars_since_high"][6] == 2 and f["swing_int_bars_since_high"][9] == 5
     assert f["swing_int_last_low"][10] == 0.99 and f["swing_int_last_type"][10] == -1
     # ATR(3) is read as ATR[t-1]: mid_c at idx 10 vs last_high 1.10
-    from smc_ml.smc.indicators import ATR
+    from tcn_alpha.smc.indicators import ATR
     a = ATR(3)
     for row in bars.head(10).iter_rows(named=True):
         a.update(row["mid_h"], row["mid_l"], row["mid_c"])

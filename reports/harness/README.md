@@ -3,7 +3,7 @@
 Question: does the harness (purged walk-forward CV, trial log, DSR, PBO, SPA) detect a planted
 edge, reject no-edge data, and does purging actually block leakage, before any real model exists?
 
-Code: `src/smc_ml/validation/synthetic.py`. Tests: `tests/validation/test_harness.py` (about 12 s).
+Code: `src/tcn_alpha/validation/synthetic.py`. Tests: `tests/validation/test_harness.py` (about 12 s).
 
 ## Setup
 
@@ -20,7 +20,7 @@ Code: `src/smc_ml/validation/synthetic.py`. Tests: `tests/validation/test_harnes
   consistent p-value, 300 stationary-bootstrap draws) is against a random-entry baseline (same events
   and exits, coin-flip direction).
 
-## Results (seeds 0..N-1, `python -m smc_ml.validation.synthetic`)
+## Results (seeds 0..N-1, `python -m tcn_alpha.validation.synthetic`)
 
 | scenario | seeds | DSR > 0.95 | naive PSR(0) > 0.95 | SPA p < 0.05 | PBO mean (median) | best variant = f0 |
 |---|---|---|---|---|---|---|
@@ -52,7 +52,7 @@ fold contains training labels whose t1 reaches into the test window and that no 
 
 ## Reproduce
 
-    SMC_ML_DATA=$(mktemp -d) PYTHONPATH=src python3.12 -B -m smc_ml.validation.synthetic [--out DIR]
+    TCN_ALPHA_DATA=$(mktemp -d) PYTHONPATH=src python3.12 -B -m tcn_alpha.validation.synthetic [--out DIR]
 
 About 65 s. Writes only to `--out` (default: a new temp dir): per-scenario trial logs and
 `summary.json`. Tests: `python3.12 -m pytest -q -p no:cacheprovider tests/validation`.
@@ -60,7 +60,7 @@ About 65 s. Writes only to `--out` (default: a new temp dir): per-scenario trial
 ## Isolation
 
 The runner requires an explicit `log_path` and raises on `None` or on `trials.default_log_path()`.
-`SMC_ML_DATA` points at a temp dir for the command and is monkeypatched (with `SMC_ML_ROOT`) in every
+`TCN_ALPHA_DATA` points at a temp dir for the command and is monkeypatched (with `TCN_ALPHA_ROOT`) in every
 test. Nothing calls `splits.unseal` or uses `purpose="holdout"`; all event times are in 2014-2015 so
 `guard` never sees sealed dates. A test asserts the redirected data dir is never created.
 

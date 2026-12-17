@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from smc_ml.data.oanda import MAX_CANDLES_PER_REQUEST, OandaClient
+from tcn_alpha.data.oanda import MAX_CANDLES_PER_REQUEST, OandaClient
 
 SCHEMA_VERSION = 1
 GRANULARITY_SECONDS = {"S5": 5, "S10": 10, "S15": 15, "S30": 30, "M1": 60, "M5": 300, "M15": 900}

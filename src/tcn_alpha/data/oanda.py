@@ -18,7 +18,7 @@ from typing import Callable, Mapping
 
 import certifi
 
-from smc_ml.config import OandaSettings
+from tcn_alpha.config import OandaSettings
 
 # transport(url, headers, timeout) -> (status, response headers, body)
 Transport = Callable[[str, Mapping[str, str], float], tuple[int, Mapping[str, str], bytes]]
@@ -76,7 +76,7 @@ class OandaClient:
         return {
             "Authorization": f"Bearer {self._settings.token}",
             "Accept-Datetime-Format": "UNIX",
-            "User-Agent": "smc-ml-data/0.1",
+            "User-Agent": "tcn-alpha-data/0.1",
         }
 
     def _throttle(self) -> None:

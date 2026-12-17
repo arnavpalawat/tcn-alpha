@@ -1,4 +1,4 @@
-# smc-ml — Master Plan
+# tcn-alpha — Master Plan
 
 > Status: **Draft v1** (2026-12-17). Living document — update it when a decision changes.
 > Goal: a cheaply trainable, SMC-aware deep-learning ensemble that trades EURUSD live via OANDA.
@@ -112,9 +112,9 @@ Each phase ends with a gate the user approves before the next begins.
 - OANDA v20 API for candles, streaming and execution
 
 ```
-smc-ml/
+tcn-alpha/
   docs/            PLAN.md, smc-spec.md, decision records
-  src/smc_ml/
+  src/tcn_alpha/
     data/          download, QA, bar building
     smc/           causal detectors
     labels/        setups, triple barrier

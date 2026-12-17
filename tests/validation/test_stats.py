@@ -3,7 +3,7 @@ import math
 import numpy as np
 import pytest
 
-from smc_ml.validation import stats
+from tcn_alpha.validation import stats
 
 
 def test_sharpe_basic_and_annualization():

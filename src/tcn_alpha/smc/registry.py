@@ -26,9 +26,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo
 
-from smc_ml.smc.core import Bar, Detector, Event, StateUpdate, Step
-from smc_ml.smc.indicators import ATR
-from smc_ml.smc.swings import SwingPivots
+from tcn_alpha.smc.core import Bar, Detector, Event, StateUpdate, Step
+from tcn_alpha.smc.indicators import ATR
+from tcn_alpha.smc.swings import SwingPivots
 
 NY = ZoneInfo("America/New_York")
 _NAN = math.nan

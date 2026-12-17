@@ -4,9 +4,9 @@ import urllib.parse
 
 import pytest
 
-from smc_ml.config import OandaSettings
-from smc_ml.data import raw
-from smc_ml.data.oanda import OandaClient
+from tcn_alpha.config import OandaSettings
+from tcn_alpha.data import raw
+from tcn_alpha.data.oanda import OandaClient
 
 NOW = lambda: dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc)  # noqa: E731
 

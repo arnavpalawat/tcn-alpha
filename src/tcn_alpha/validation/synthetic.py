@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import polars as pl
 
-from smc_ml.validation import cv, stats, trials
+from tcn_alpha.validation import cv, stats, trials
 
 UTC = dt.timezone.utc
 DAY = dt.timedelta(days=1)
@@ -231,7 +231,7 @@ def leak_trap_tstat(ds: Dataset, *, purge: bool) -> float:
 def main(argv: list[str] | None = None) -> None:
     """Reproduce the report numbers. Writes ONLY into --out (default: a fresh temp dir).
 
-        SMC_ML_DATA=$(mktemp -d) PYTHONPATH=src python3.12 -B -m smc_ml.validation.synthetic
+        TCN_ALPHA_DATA=$(mktemp -d) PYTHONPATH=src python3.12 -B -m tcn_alpha.validation.synthetic
     """
     import argparse
     import json

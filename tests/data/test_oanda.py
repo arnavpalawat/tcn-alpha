@@ -1,7 +1,7 @@
 import pytest
 
-from smc_ml.config import OandaSettings
-from smc_ml.data.oanda import OandaClient, OandaError
+from tcn_alpha.config import OandaSettings
+from tcn_alpha.data.oanda import OandaClient, OandaError
 
 SETTINGS = OandaSettings(token="tok", account_id="acc")
 

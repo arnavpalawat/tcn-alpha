@@ -5,9 +5,9 @@ import json
 import polars as pl
 import pytest
 
-from smc_ml.viz import build_figure
-from smc_ml.viz.__main__ import main
-from smc_ml.viz.events import parse_events
+from tcn_alpha.viz import build_figure
+from tcn_alpha.viz.__main__ import main
+from tcn_alpha.viz.events import parse_events
 
 UTC = dt.timezone.utc
 TS = pl.Datetime("us", "UTC")

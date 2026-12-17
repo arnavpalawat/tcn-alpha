@@ -4,10 +4,10 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from smc_ml.smc.core import run_detector
-from smc_ml.smc.registry import GROUPS, LevelRegistry
-from smc_ml.smc.swings import SwingPivots
-from smc_ml.smc.testing import assert_detector_contract, make_bars, random_bars
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.registry import GROUPS, LevelRegistry
+from tcn_alpha.smc.swings import SwingPivots
+from tcn_alpha.smc.testing import assert_detector_contract, make_bars, random_bars
 
 NY = ZoneInfo("America/New_York")
 PIP = 0.0001

@@ -2,7 +2,7 @@
 
 One line per detector, in tests/smc/test_<name>.py:
 
-    from smc_ml.smc.testing import assert_detector_contract, random_bars
+    from tcn_alpha.smc.testing import assert_detector_contract, random_bars
     def test_contract(): assert_detector_contract(lambda: MyDetector("M5"))
 
 Pass `bars=` (a frame that makes the detector fire) if the default random walk produces no events.
@@ -19,7 +19,7 @@ from collections.abc import Iterable, Sequence
 
 import polars as pl
 
-from smc_ml.smc.core import DetectorFactory, Event, StateUpdate, join_known_at, run_detector
+from tcn_alpha.smc.core import DetectorFactory, Event, StateUpdate, join_known_at, run_detector
 
 UTC = dt.timezone.utc
 T0 = dt.datetime(2024, 1, 2, 0, 5, tzinfo=UTC)  # a Tuesday
@@ -29,7 +29,7 @@ T0 = dt.datetime(2024, 1, 2, 0, 5, tzinfo=UTC)  # a Tuesday
 
 def make_bars(ohlc: Sequence[tuple[float, float, float, float]], *, start: dt.datetime = T0, minutes: int = 5,
               spread: float | Sequence[float] = 0.0001) -> pl.DataFrame:
-    """Bars in the real smc_ml.data.bars schema from MID (o, h, l, c) tuples. ts_close = start + i*minutes.
+    """Bars in the real tcn_alpha.data.bars schema from MID (o, h, l, c) tuples. ts_close = start + i*minutes.
     bid/ask = mid -/+ spread/2 (spread may be a per-bar sequence). Gaps between bars are allowed by
     construction elsewhere; here bars are contiguous."""
     spreads = [spread] * len(ohlc) if isinstance(spread, (int, float)) else list(spread)

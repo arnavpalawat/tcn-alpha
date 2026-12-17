@@ -1,4 +1,4 @@
-"""Normalise a spec §1 event DataFrame into drawable items (no dependency on smc_ml.smc).
+"""Normalise a spec §1 event DataFrame into drawable items (no dependency on tcn_alpha.smc).
 
 Columns: event_id, type, direction, tf, known_at, anchor_at, price | top/bottom, attrs, state.
 `attrs` / `state` may be Struct columns, dicts or JSON strings.

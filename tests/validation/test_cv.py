@@ -3,8 +3,8 @@ import datetime as dt
 import polars as pl
 import pytest
 
-from smc_ml.data.splits import HoldoutViolation, SplitConfig, unseal
-from smc_ml.validation import cv
+from tcn_alpha.data.splits import HoldoutViolation, SplitConfig, unseal
+from tcn_alpha.validation import cv
 
 UTC = dt.timezone.utc
 H = dt.timedelta(hours=1)

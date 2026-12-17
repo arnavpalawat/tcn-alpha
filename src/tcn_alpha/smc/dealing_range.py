@@ -48,9 +48,9 @@ import datetime as dt
 import math
 from dataclasses import dataclass
 
-from smc_ml.smc.core import Bar, Detector, Event, StateUpdate, Step
-from smc_ml.smc.indicators import ATR
-from smc_ml.smc.swings import SwingPivots
+from tcn_alpha.smc.core import Bar, Detector, Event, StateUpdate, Step
+from tcn_alpha.smc.indicators import ATR
+from tcn_alpha.smc.swings import SwingPivots
 
 _NAN = math.nan
 FEATURES = ("dr_pd_pos", "dr_pd_pos_clipped", "dr_range_atr", "dr_dist_eq_atr", "dr_retracement_depth",
