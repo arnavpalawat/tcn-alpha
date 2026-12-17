@@ -113,7 +113,6 @@ def test_features_hand_checked():
     assert f["swing_int_bars_since_high"][6] == 2 and f["swing_int_bars_since_high"][9] == 5
     assert f["swing_int_last_low"][10] == 0.99 and f["swing_int_last_type"][10] == -1
     # ATR(3) is read as ATR[t-1]: mid_c at idx 10 vs last_high 1.10
-    atr_prev = 0.0  # recompute from ATR class independently
     from smc_ml.smc.indicators import ATR
     a = ATR(3)
     for row in bars.head(10).iter_rows(named=True):
