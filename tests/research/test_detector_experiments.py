@@ -178,3 +178,80 @@ def test_grid_crossings_refractory_and_placebo_exclusion():
     assert idx.tolist() == [1, 3, 25] and d.tolist() == [1, 1, -1]
     idx, _ = de.grid_crossings(ba, 50, 0, refractory=2, exclude_near_50=2.0)  # every line of a 50-grid is a 00/50 line
     assert len(idx) == 0
+
+
+# ------------------------------------------------------------------------------------------ sweep classes
+
+def _ev(eid, ts, direction, attrs):
+    from tcn_alpha.smc.core import Event
+    return Event(event_id=eid, type="sweep_breach", direction=direction, tf="M5", known_at=ts, anchor_at=ts, price=1.1,
+                 attrs=attrs)
+
+
+def _tables(specs):
+    """specs: (id, bar_idx, direction, attrs, resolved_class, resolved_bar_idx|None) -> core event/update frames."""
+    from tcn_alpha.smc.core import StateUpdate, events_frame, updates_frame
+    at = lambda i: T0 + dt.timedelta(minutes=5 * i)  # noqa: E731
+    evs = [_ev(s[0], at(s[1]), s[2], s[3]) for s in specs]
+    ups = [StateUpdate(s[0], at(s[5]), {"resolved_class": s[4], "resolved_at": at(s[5])}) for s in specs if s[4]]
+    return events_frame(evs), updates_frame(ups)
+
+
+def test_sweep_table_reads_primary_fields_and_buckets_depth():
+    a_old = {"level_type": "pdh", "group": "pd", "penetration_atr": 0.1}
+    a_new = {"primary_level_type": "round", "primary_group": "round", "level_type": "stale", "group": "stale",
+             "penetration_atr": 0.7}
+    a_plc = {"level_type": "placebo", "group": "placebo", "penetration_atr": 2.0}
+    a_nan = {"level_type": "swing_high", "group": "swing", "penetration_atr": float("nan")}
+    ev, up = _tables([("a", 10, 1, a_old, "wick_sweep", 10), ("b", 12, -1, a_new, "held_breakout", 15),
+                      ("c", 14, 1, a_plc, "failed_breakout", 16), ("d", 20, 1, a_nan, None, None)])
+    t = de.sweep_table(ev, up).sort("event_id")
+    assert t["level_type"].to_list() == ["pdh", "round", "placebo", "swing_high"]
+    assert t["group"].to_list() == ["pd", "round", "placebo", "swing"]
+    assert t["depth"].to_list() == ["<0.25", "0.5-1", "1+", "na"]
+    assert t["is_placebo"].to_list() == [False, False, True, False]
+    assert t["resolved_class"].to_list() == ["wick_sweep", "held_breakout", "failed_breakout", "unresolved"]
+    assert t["resolved_at"][1] == T0 + dt.timedelta(minutes=75)  # delayed target stamped at its own update
+
+
+def test_base_rates_hand_counts():
+    a = lambda g: {"level_type": g, "group": g, "penetration_atr": 0.3}  # noqa: E731
+    specs = [("e%d" % i, i, 1, a("round"), c, i + 1) for i, c in enumerate(
+        ["wick_sweep", "wick_sweep", "failed_breakout", "held_breakout"])]
+    specs += [("p%d" % i, 10 + i, 1, a("placebo"), c, 11 + i) for i, c in enumerate(["held_breakout", None])]
+    ev, up = _tables(specs)
+    r = de.sweep_base_rates(de.sweep_table(ev, up), ["group"]).sort("group")
+    d = {x["group"]: x for x in r.iter_rows(named=True)}
+    assert (d["round"]["n"], d["round"]["n_wick_sweep"], d["round"]["n_failed_breakout"], d["round"]["n_held_breakout"]) == (4, 2, 1, 1)
+    assert d["round"]["rate_wick_sweep"] == pytest.approx(0.5) and d["round"]["rate_held_breakout"] == pytest.approx(0.25)
+    assert d["placebo"]["n_unresolved"] == 1 and d["placebo"]["rate_held_breakout"] == pytest.approx(1.0)
+
+
+def test_detector_series_class_counts():
+    """Hand-built path through the real SweepDetector, restricted to round levels. Expected: wick x2 (BSL 1.1000, SSL 1.0950),
+    failed x1 (1.1050), held x1 (1.1100)."""
+    from tcn_alpha.smc.core import run_detector
+    from tcn_alpha.smc.sweep import SweepDetector
+    p = PIP
+    closes = [1.0990] * 21 + [1.0995, 1.0995]
+    wick_bar = 21  # its HIGH goes through 1.1000 (set below) but it closes back inside
+    for x in np.arange(1.0995 + 5 * p, 1.1046, 5 * p):  # climb, crossing the already-swept 1.1000
+        closes.append(round(float(x), 5))
+    closes += [1.1053, 1.1046]  # failed breakout of 1.1050: close beyond, then back inside next bar
+    for x in np.arange(1.1046 + 5 * p, 1.1099, 5 * p):
+        closes.append(round(float(x), 5))
+    closes += [1.1103, 1.1104, 1.1104, 1.1105]  # held: beyond 1.1100 for N=3 more closes
+    for x in np.arange(1.1105 - 10 * p, 1.0954, -10 * p):  # descend through swept levels
+        closes.append(round(float(x), 5))
+    closes += [1.0953]
+    sslbar = len(closes) - 1
+    b = bars_from_closes(closes)
+    hi, lo = b["mid_h"].to_numpy().copy(), b["mid_l"].to_numpy().copy()
+    hi[wick_bar] = 1.1003
+    lo[sslbar] = 1.0946
+    b = b.with_columns(mid_h=pl.Series(hi), mid_l=pl.Series(lo), ask_h=pl.Series(hi + 0.00005), bid_l=pl.Series(lo - 0.00005))
+    res = run_detector(SweepDetector("M5", N=3, groups={"round"}), b)
+    t = de.sweep_table(res.events, res.state_updates)
+    counts = t.group_by("resolved_class").len().sort("resolved_class")
+    got = dict(zip(counts["resolved_class"], counts["len"]))
+    assert got == {"wick_sweep": 2, "failed_breakout": 1, "held_breakout": 1}, got
