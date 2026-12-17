@@ -68,15 +68,30 @@ class BrainError(SystemExit):
 
 
 # ---------------------------------------------------------------- git helpers
+# Inside git hooks these point at the repo being committed (GIT_INDEX_FILE may even be a
+# temporary index). They must reach calls on *this* repo, but must NOT leak into calls that
+# target another worktree (the brain), or we'd read/write the wrong index and backdate commits.
+_REPO_BOUND_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR",
+                   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                   "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_REFLOG_ACTION")
+
+
+def _env_for(cwd: Path | None) -> dict | None:
+    if cwd is None:
+        return None  # inherit: operating on the caller's repo
+    return {k: v for k, v in os.environ.items() if k not in _REPO_BOUND_ENV}
+
+
 def git(*args: str, cwd: Path | None = None, check: bool = True) -> str:
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=_env_for(cwd))
     if check and r.returncode != 0:
         raise BrainError(f"git {' '.join(args)} failed: {r.stderr.strip()}")
     return r.stdout.strip()
 
 
 def git_ok(*args: str, cwd: Path | None = None) -> bool:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                          env=_env_for(cwd)).returncode == 0
 
 
 def common_dir() -> Path:
