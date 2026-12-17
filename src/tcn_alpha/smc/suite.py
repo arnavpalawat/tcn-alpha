@@ -3,7 +3,9 @@
     python -m tcn_alpha.smc.suite --instrument EUR_USD --tf M5 --start 2010-03-01 --end 2010-03-15 [--charts N] [--out DIR]
 
 Bars come ONLY from `tcn_alpha.data.splits.load_bars(..., purpose="development")` (the holdout guard refuses
-anything else). Artifacts go to data_dir()/derived/detectors/<run>/ (never git): events.parquet,
+anything else), or with `--source candles` from S5 candles built in memory by `bars.make_bars` (in-session only;
+the candles go through `splits.guard(purpose="development")` first; `--warmup-days` of earlier candles feed the
+detectors, stats cover the window only, NaN rates are reported raw (warm-up included) and after warm-up). Artifacts go to data_dir()/derived/detectors/<run>/ (never git): events.parquet,
 state_updates.parquet, features.parquet, summary.json, charts/*.html.
 
 Adding a detector = one line in `DETECTORS`. HTF alignment and order blocks are picked up automatically once
@@ -27,7 +29,8 @@ from pathlib import Path
 import polars as pl
 
 from tcn_alpha import config
-from tcn_alpha.data import splits
+from tcn_alpha.data import bars as bars_mod
+from tcn_alpha.data import candles, splits
 from tcn_alpha.smc.core import Detector, run_detector
 from tcn_alpha.smc.dealing_range import DealingRange
 from tcn_alpha.smc.displacement import Displacement
@@ -220,6 +223,26 @@ def render_charts(res: SuiteResult, bars: pl.DataFrame, tf: str, out_dir: Path, 
 
 # ----------------------------------------------------------------------------- CLI
 
+def load_candle_bars(instrument: str, tf: str, t0: dt.datetime, t1: dt.datetime, warmup_days: int) -> pl.DataFrame:
+    """In-memory in-session bars from S5 candles over [t0 - warmup, t1), development years only. Bars labelled
+    by ts_close; a bar closing after t1 is dropped (its candles would be cut)."""
+    lo = max(t0 - dt.timedelta(days=warmup_days), splits.SPLIT.dev_start)
+    c = candles.load(config.data_dir(), instrument, "S5", lo.date(), t1.date() + dt.timedelta(days=1))
+    c = c.filter(pl.col("ts") < t1)
+    splits.guard(c, "development", instrument=instrument, time_cols=("ts",))
+    if c.height == 0:
+        return pl.DataFrame(schema={TS: pl.Datetime("us", "UTC")})
+    b = bars_mod.make_bars(c, tf).filter((pl.col(TS) >= lo) & (pl.col(TS) < t1))
+    return splits.guard(b, "development", instrument=instrument)
+
+
+def window_result(res: SuiteResult, t0: dt.datetime) -> SuiteResult:
+    """Restrict a warm-up-inclusive run to the reporting window (events known at/after t0)."""
+    ev = res.events.filter(pl.col("known_at") >= t0)
+    up = res.state_updates.filter(pl.col("event_id").is_in(ev["event_id"].implode()))
+    return SuiteResult(ev, up, res.features.filter(pl.col(TS) >= t0), res.seconds)
+
+
 def summarize(res: SuiteResult, bars: pl.DataFrame) -> dict:
     n_days = max(bars[TS].dt.date().n_unique(), 1)
     return {"bars": bars.height, "days": n_days, "t4_events_checked": check_t4_events(res.events, res.state_updates),
@@ -237,17 +260,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", type=Path)
     p.add_argument("--t1-cuts", type=int, default=3, help="random truncation points for the real-data T1 spot-check (0 = skip)")
     p.add_argument("--detectors", nargs="*")
+    p.add_argument("--source", choices=("bars", "candles"), default="bars", help="bars = on-disk bars; candles = S5 -> bars in memory")
+    p.add_argument("--warmup-days", type=int, help="candles source: earlier days fed to the detectors (default 30; bars source: 0)")
     a = p.parse_args(argv)
     t0, t1 = to_utc(a.start), to_utc(a.end)
     if t0 < splits.SPLIT.dev_start or t1 > splits.SPLIT.dev_end:  # the guard only seals the holdout; sign-off is dev years only
         raise SystemExit(f"window must lie inside the development split {splits.SPLIT.dev_start:%Y-%m-%d}..{splits.SPLIT.dev_end:%Y-%m-%d}")
-    bars = splits.load_bars(a.instrument, a.tf, t0, t1, purpose="development")
+    wu = a.warmup_days if a.warmup_days is not None else (30 if a.source == "candles" else 0)
+    if a.source == "candles":
+        bars = load_candle_bars(a.instrument, a.tf, t0, t1, wu)
+    else:
+        bars = splits.load_bars(a.instrument, a.tf, t0, t1, purpose="development")
     if bars.height == 0:
-        raise SystemExit(f"no bars for {a.instrument} {a.tf} {a.start}..{a.end} under {config.data_dir()}")
+        raise SystemExit(f"no bars for {a.instrument} {a.tf} {a.start}..{a.end} ({a.source}) under {config.data_dir()}")
     out = a.out or config.data_dir() / "derived" / "detectors" / f"{a.instrument}_{a.tf}_{t0:%Y%m%d}_{t1:%Y%m%d}"
     out.mkdir(parents=True, exist_ok=True)
-    res = run_suite(bars, a.tf, a.detectors)
-    summary = {"instrument": a.instrument, "tf": a.tf, "start": t0.isoformat(), "end": t1.isoformat(), **summarize(res, bars)}
+    full = run_suite(bars, a.tf, a.detectors)
+    res, win = window_result(full, t0), bars.filter(pl.col(TS) >= t0)
+    summary = {"instrument": a.instrument, "tf": a.tf, "start": t0.isoformat(), "end": t1.isoformat(), "source": a.source,
+               "warmup_days": wu, "warmup_bars": bars.height - win.height, **summarize(res, win),
+               "nan_rates_raw": nan_rates(full.features)}
     if a.t1_cuts:
         summary["t1_spot_check"] = t1_spot_check(bars, a.tf, a.detectors, k=a.t1_cuts)
     for name, df in (("events", res.events), ("state_updates", res.state_updates), ("features", res.features)):
