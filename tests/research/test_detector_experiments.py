@@ -381,8 +381,7 @@ def test_run_all_logs_every_comparison_and_writes_reports(tmp_path):
     from tcn_alpha.smc.sweep import SweepDetector
     b = bars_from_closes(disp_path(12_000, cont_pips=1.0, seed=31), wick=0.00005)
     disp = run_detector(Displacement("M5", m=3.0), b)
-    sw = run_detector(SweepDetector("M5", N=3), b)
-    ev, up = pl.concat([disp.events, sw.events]), pl.concat([disp.state_updates, sw.state_updates])
+    ev, up = de.run_detectors(b, "M5")
     log = tmp_path / "trials.jsonl"
     res = de.run_all(b, ev, up, de.constant_cost(0.6), horizons=(3, 6), n_boot=50, seed=1, log_path=log)
     n_cmp = sum(res[k].height for k in ("round_numbers", "sweep_outcomes", "displacement"))
@@ -404,3 +403,25 @@ def test_markdown_blanks_nan_and_handles_empty():
 def test_main_refuses_without_gate_confirmation(capsys):
     with pytest.raises(SystemExit):
         de.main(["--tf", "M5", "--start", "2018-01-01", "--end", "2018-02-01"])  # argparse stops before any import or read
+
+
+def test_real_detector_stack_yields_placebo_sweeps_and_default_would_not():
+    from tcn_alpha.smc.core import run_detector
+    from tcn_alpha.smc.sweep import SweepDetector
+    b = bars_from_closes(ar_path(8000, seed=41), wick=0.00005)
+    ev, up = de.run_detectors(b, "M5")
+    t = de.sweep_table(ev, up)
+    assert t["is_placebo"].sum() > 5 and (~t["is_placebo"]).sum() > 0
+    dflt = run_detector(SweepDetector("M5"), b)  # contract default excludes placebo
+    assert not de.sweep_table(dflt.events, dflt.state_updates)["is_placebo"].any()
+    with pytest.raises(ValueError, match="zero placebo"):
+        de.sweep_experiment(b, dflt.events, dflt.state_updates, de.constant_cost(0.6), horizons=(3,), n_boot=20, log=False)
+
+
+def test_merged_breach_is_placebo_only_if_all_sources_are():
+    mk = lambda g, **k: {"primary_level_type": g[0], "primary_group": g[0], "groups": g, "penetration_atr": 0.3, **k}  # noqa: E731
+    ev, up = _tables([("m1", 1, 1, mk(("placebo", "pd")), "wick_sweep", 1), ("m2", 2, 1, mk(["placebo", "placebo"]), "wick_sweep", 2),
+                      ("m3", 3, 1, mk(("round", "placebo")), "wick_sweep", 3)])
+    t = de.sweep_table(ev, up).sort("event_id")
+    assert t["is_placebo"].to_list() == [False, True, False]
+    assert t["group"].to_list() == ["pd", "placebo", "round"]
