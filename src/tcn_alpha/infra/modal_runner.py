@@ -1,0 +1,217 @@
+"""Run the same walk-forward x ensemble jobs locally (CPU / Apple MPS / CUDA) or on Modal (roadmap P4.6).
+
+One job abstraction (`JobSpec`: importable function path, JSON params, fold, seed, purpose) and one
+entry point (`run_jobs`). The job function is called as `fn(params, data)` where `data` is a
+`DataAccessor` (guarded bar loading plus `.fold`, `.seed`, `.device`); it never sees raw paths and
+returns a JSON-able result dict (metrics, optionally `returns`).
+
+Invariants
+- Single-writer trial log: only the CALLER of `run_jobs` calls `log_trial`, locally, once per job
+  (failures included, status "error"), so the trial count the deflated Sharpe ratio uses is honest.
+  Remote containers never write the log.
+- Jobs can never open the sealed holdout: the accessor holds no unseal token, purpose "holdout" is
+  refused, and every read goes through `splits.load_bars`/`splits.guard`.
+- `modal` is imported lazily and only by the modal backend.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib
+import json
+import random
+import re
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from tcn_alpha import config
+from tcn_alpha.data import splits
+from tcn_alpha.validation import trials
+
+_FN_PATH = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_]\w*$")
+_ONE_US = dt.timedelta(microseconds=1)
+
+
+def _iso(t: dt.datetime) -> str:
+    return t.isoformat()
+
+
+@dataclass(frozen=True)
+class FoldSpec:
+    """JSON-able fold: row positions in the events frame plus the test window (UTC, half-open)."""
+
+    index: int
+    train: tuple[int, ...]
+    test: tuple[int, ...]
+    test_start: str
+    test_end: str
+
+    @classmethod
+    def from_fold(cls, fold: Any) -> FoldSpec:
+        """Build from a `validation.cv.Fold`."""
+        return cls(fold.index, tuple(fold.train), tuple(fold.test), _iso(fold.test_start), _iso(fold.test_end))
+
+    def window(self) -> tuple[dt.datetime, dt.datetime]:
+        return dt.datetime.fromisoformat(self.test_start), dt.datetime.fromisoformat(self.test_end)
+
+
+@dataclass(frozen=True)
+class JobSpec:
+    """Picklable description of one job. The same spec runs unchanged on every backend."""
+
+    fn: str  # "pkg.module:function"
+    params: dict[str, Any]
+    fold: FoldSpec
+    seed: int
+    purpose: str = "development"
+    instrument: str = "EUR_USD"
+    tf: str = "M5"
+
+    def __post_init__(self) -> None:
+        if not _FN_PATH.match(self.fn):
+            raise ValueError(f"fn must look like 'pkg.module:function', got {self.fn!r}")
+        json.dumps(self.params, allow_nan=False)  # params must be JSON-able
+        if self.purpose == "holdout":
+            raise splits.HoldoutViolation("the runner never opens the sealed holdout; do that outside it")
+        splits.check_instrument(self.instrument, self.purpose)
+        lo, hi = self.fold.window()
+        splits.guard((lo, hi - _ONE_US), self.purpose, instrument=self.instrument)
+
+
+def make_jobs(
+    fn: str, params: dict[str, Any], folds: Iterable[Any], seeds: Sequence[int], **kw: Any
+) -> list[JobSpec]:
+    """Walk-forward folds x ensemble seeds, in a deterministic order (fold-major)."""
+    return [JobSpec(fn, dict(params), FoldSpec.from_fold(f), s, **kw) for f in folds for s in seeds]
+
+
+def resolve_fn(path: str) -> Callable[..., dict[str, Any]]:
+    module, name = path.split(":")
+    return getattr(importlib.import_module(module), name)
+
+
+def pick_device() -> str:
+    """mps -> cuda -> cpu; 'cpu' when torch is not installed (it is not a hard dependency)."""
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    try:
+        import torch
+    except ImportError:
+        return
+    torch.manual_seed(seed)
+
+
+@dataclass
+class DataAccessor:
+    """What a job sees instead of paths. Holds NO unseal token, so sealed dates are unreachable."""
+
+    root: Path = field(repr=False)
+    spec: JobSpec
+
+    @property
+    def fold(self) -> FoldSpec:
+        return self.spec.fold
+
+    @property
+    def seed(self) -> int:
+        return self.spec.seed
+
+    device: str = "cpu"
+
+    def bars(self, start: dt.datetime, end: dt.datetime | None = None, *, tf: str | None = None):
+        return splits.load_bars(
+            self.spec.instrument, tf or self.spec.tf, start, end, self.spec.purpose, root=self.root
+        )
+
+
+def execute_job(spec: JobSpec, root: Path | str | None = None, device: str | None = None) -> dict[str, Any]:
+    """Run one job; never raises. Returns {"status": "ok"|"error", "result": {...}|None, "error": str|None}.
+
+    Pure with respect to the trial log: it does not write it (remote containers run this too).
+    """
+    try:
+        seed_everything(spec.seed)
+        data = DataAccessor(Path(root) if root else config.data_dir(), spec, device or pick_device())
+        result = resolve_fn(spec.fn)(dict(spec.params), data)
+        json.dumps(result, allow_nan=True)  # must be JSON-able to be logged / returned
+        return {"status": "ok", "result": result, "error": None}
+    except Exception as e:  # noqa: BLE001 - a failed job must still be reported and logged
+        return {"status": "error", "result": None, "error": f"{type(e).__name__}: {e}"}
+
+
+def echo_job(params: dict[str, Any], data: DataAccessor) -> dict[str, Any]:
+    """Smoke-test job (importable by process-pool workers): seeded draw, no data access."""
+    rng = np.random.default_rng(data.seed)
+    return {"metrics": {"draw": float(rng.random()), "fold": data.fold.index}, "returns": [float(rng.normal())]}
+
+
+def _finite(x: Any) -> Any:
+    """Make a structure safe for `log_trial` (allow_nan=False): non-finite floats become None."""
+    if isinstance(x, float):
+        return x if np.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _finite(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_finite(v) for v in x]
+    return x
+
+
+def log_outcome(experiment: str, spec: JobSpec, outcome: dict[str, Any], log_path: Path | None) -> dict[str, Any]:
+    """Log one job (ok or error) locally. The only place trials are written."""
+    res = outcome.get("result") or {}
+    metrics = _finite({**res.get("metrics", {}), "status": outcome["status"]})
+    if outcome["error"]:
+        metrics["error"] = outcome["error"]
+    return trials.log_trial(
+        experiment,
+        {"fn": spec.fn, "params": spec.params, "seed": spec.seed, "purpose": spec.purpose,
+         "instrument": spec.instrument, "tf": spec.tf},
+        folds=[spec.fold.index],
+        returns=_finite(res.get("returns")) if res.get("returns") is not None else None,
+        metrics=metrics,
+        log_path=log_path,
+    )
+
+
+def _run_local(specs: Sequence[JobSpec], root: Path | None, max_parallel: int, device: str | None):
+    if max_parallel <= 1:
+        yield from (execute_job(s, root, device) for s in specs)
+        return
+    with ProcessPoolExecutor(max_workers=max_parallel) as ex:  # spawn on macOS: fn must be importable
+        yield from ex.map(execute_job, specs, [root] * len(specs), [device] * len(specs))
+
+
+def run_jobs(
+    jobs: Sequence[JobSpec],
+    backend: str = "local",
+    *,
+    experiment: str,
+    max_parallel: int = 1,
+    log_path: Path | None = None,
+    data_root: Path | None = None,
+    device: str | None = None,
+) -> list[dict[str, Any]]:
+    """Execute `jobs` and log every one locally. Returns outcomes in job order."""
+    if backend != "local":
+        raise ValueError(f"unknown backend {backend!r}")
+    jobs = list(jobs)
+    outcomes = []
+    for spec, outcome in zip(jobs, _run_local(jobs, data_root, max_parallel, device)):
+        log_outcome(experiment, spec, outcome, log_path)
+        outcomes.append(outcome)
+    return outcomes
