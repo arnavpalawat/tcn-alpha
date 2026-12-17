@@ -6,9 +6,12 @@ The only causal requirement is on the interval: entry happens strictly after `kn
 Label definition (one row per candidate; candidate columns pass through untouched)
 - Entry: the first bar of the candidate's `tf` whose `ts_open >= known_at` (t+1). Long fills at that
   bar's ASK open plus entry slippage; short at its BID open minus entry slippage. Never at `known_at`.
-- Barriers, re-expressed on the ACTUAL fill E: risk distance d_sl = |entry_ref - sl|, reward distance
-  d_tp = |tp - entry_ref|. Long: SL = E - d_sl, TP = E + d_tp; short mirrored. 1R = d_sl, so a
-  stop-out is exactly -1R before exit slippage/commission.
+- Barriers are the candidate's ABSOLUTE price levels `sl` / `tp` (structural; same as the P2.2 backtester),
+  not re-based on the fill. 1R = |entry_fill - sl|, so entry slippage changes R on every outcome.
+  If the fill is already at or beyond SL or TP, the row is not labelled: label 0, null ret_R/ret_pips,
+  exit_reason "entry_beyond_barrier", censored False (t0 = t1 = entry bar close, bars_held 0).
+- Entry bar: a market entry fills at the bar's open, so that bar's full range comes after the fill and
+  both barriers are checked on it, with the normal S5 tie rules.
 - Executable side for exits: a long's SL/TP are tested on BID high/low, a short's on ASK low/high.
 - Vertical barrier: the bar `horizon` bars after entry counting the entry bar as bar 1, or, if
   `max_wallclock` is given and sooner, the first bar with ts_close >= ts_open(entry) + max_wallclock
@@ -21,7 +24,7 @@ Label definition (one row per candidate; candidate columns pass through untouche
   open, not at the barrier level (worse for a stop, better for a take-profit).
 - Label: +1 TP first, -1 SL first, 0 time barrier (and 0 for censored rows, see below).
 - ret_R / ret_pips are net of entry+exit slippage, the spread (bid vs ask sides) and 2 commissions;
-  R = pnl / d_sl.
+  R = pnl / |entry_fill - sl|.
 - mfe_R / mae_R: best / worst excursion (R, mae >= 0) on the executable side while held. On a barrier
   exit bar only the exit price counts (intra-bar order unknown); a time-exit bar counts fully.
 - Censoring: if no barrier is hit and the vertical barrier lies beyond the visible data, the row is
@@ -34,10 +37,11 @@ Label definition (one row per candidate; candidate columns pass through untouche
   contract and the average_uniqueness grid of bar closes), t1 = ts_close of the exit bar (conservative:
   >= the true exit instant). `entry_ts` is the actual fill time (entry bar open, == known_at normally).
 
-Cost interface (duck-typed; P2.1 supplies a real one): `slippage(ts, side, kind) -> float` is an
-adverse price amount (>= 0, price units), side "buy"/"sell", kind in entry|stop|target|time;
-`commission(units) -> float` is quote currency per fill, charged on entry and exit (price-equivalent
-commission/units).
+Cost interface (duck-typed; matches P2.1 `CostModel`): `slippage(ts, side, kind) -> float` with side +1
+(buy) / -1 (sell) and kind in market|stop|limit returns a NON-NEGATIVE price magnitude, applied as
+`fill = quote + side*slip`. Mapping (as the backtester): entry at open "market"; SL exit "stop"; TP exit
+"limit"; time exit at close "market". `commission(units)` is account currency per fill, charged on entry
+and exit (price-equivalent commission/units).
 """
 
 from __future__ import annotations
@@ -65,12 +69,12 @@ OUT_SCHEMA = {
 
 
 class Costs(Protocol):
-    def slippage(self, ts: dt.datetime, side: str, kind: str) -> float: ...
+    def slippage(self, ts: dt.datetime, side: int, kind: str) -> float: ...
     def commission(self, units: float) -> float: ...
 
 
 class ZeroCosts:
-    def slippage(self, ts: dt.datetime, side: str, kind: str) -> float:
+    def slippage(self, ts: dt.datetime, side: int, kind: str) -> float:
         return 0.0
 
     def commission(self, units: float) -> float:
@@ -174,8 +178,7 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
     if d not in (1, -1):
         raise ValueError(f"direction must be +1/-1, got {d!r}")
     ref, sl0, tp0 = float(cand["entry_ref"]), float(cand["sl"]), float(cand["tp"])
-    d_sl, d_tp = (ref - sl0) * d, (tp0 - ref) * d
-    if d_sl <= 0 or d_tp <= 0:
+    if (ref - sl0) * d <= 0 or (tp0 - ref) * d <= 0:
         raise ValueError(f"candidate {cand['candidate_id']!r}: sl/tp on the wrong side of entry_ref")
     long = d == 1
     known_us = int(_us(pl.Series([cand["known_at"]], dtype=pl.Datetime("us", "UTC")))[0])
@@ -186,9 +189,12 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
     # `known_at` is the decision bar's close, so bar i0 is t+1. Entry on the executable open.
     entry_open = _dt(B.open_us[i0])
     e_side, x_side = ("ask", "bid") if long else ("bid", "ask")
-    slip_in = costs.slippage(entry_open, "buy" if long else "sell", "entry")
-    E = float(B.px[f"{e_side}_o"][i0]) + d * slip_in
-    sl, tp = E - d * d_sl, E + d * d_tp
+    E = float(B.px[f"{e_side}_o"][i0]) + d * costs.slippage(entry_open, d, "market")
+    sl, tp = sl0, tp0
+    if (E - sl) * d <= 0 or (tp - E) * d <= 0:  # filled at/beyond a barrier: not labelled, stays visible
+        t = _dt(B.close_us[i0])
+        return (0, None, None, t, t, entry_open, E, None, "entry_beyond_barrier", "none", 0, None, None, False)
+    risk = (E - sl) * d  # 1R
     # vertical barrier index (inclusive) and whether it is visible
     iv = i0 + horizon - 1
     if max_wc is not None:
@@ -234,15 +240,15 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
     t0 = _dt(B.close_us[i0])
     t1 = _dt(B.close_us[exit_bar])
     bars_held = exit_bar - i0 + 1
-    mfe, mae = max(float(best), 0.0) / d_sl, max(float(worst), 0.0) / d_sl
+    mfe, mae = max(float(best), 0.0) / risk, max(float(worst), 0.0) / risk
     if censored:
         return (0, None, None, t0, t1, entry_open, E, None, exit_reason, "none", bars_held, mfe, mae, True)
-    kind = {"sl": "stop", "tp": "target", "time": "time"}[exit_reason]
+    kind = {"sl": "stop", "tp": "limit", "time": "market"}[exit_reason]
     ts_exit = _dt(B.open_us[exit_bar])
-    px_net = px_exit - d * costs.slippage(ts_exit, "sell" if long else "buy", kind)
+    px_net = px_exit - d * costs.slippage(ts_exit, -d, kind)
     pnl = (px_net - E) * d - 2.0 * costs.commission(units) / units
     label = {"tp": 1, "sl": -1, "time": 0}[exit_reason]
-    return (label, pnl / d_sl, pnl / pip, t0, t1, entry_open, E, px_net, exit_reason, tie, bars_held, mfe, mae, False)
+    return (label, pnl / risk, pnl / pip, t0, t1, entry_open, E, px_net, exit_reason, tie, bars_held, mfe, mae, False)
 
 
 def _break_tie(B: _Tf, j: int, long: bool, x_side: str, sl: float, tp: float, s5_ts, s5_px):

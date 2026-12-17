@@ -100,7 +100,7 @@ def test_bid_ask_sides_long_and_short():
     r = one(run(cand(**s), make_bars([FLAT, dn], spread), horizon=1))
     assert r["entry_price"] == pytest.approx(1.0999) and r["exit_reason"] == "time"
     r = one(run(cand(**s), make_bars([FLAT, (1.1000, 1.1002, 1.09775, 1.0990)], spread), horizon=1))
-    assert r["exit_reason"] == "tp" and r["ret_R"] == pytest.approx(2.0)
+    assert r["exit_reason"] == "tp" and r["ret_R"] == pytest.approx(0.0019 / 0.0011)
     # a long whose mid never moves loses the spread by the time barrier
     r = one(run(cand(), make_bars([FLAT, FLAT], spread), horizon=1))
     assert r["ret_pips"] == pytest.approx(-2.0)
@@ -179,24 +179,59 @@ def test_censored_when_next_bar_is_sealed(tmp_path):
     assert r["censored"] is False and r["exit_reason"] == "time" and r["t1"] >= sp.sealed_start
 
 
-def test_costs_reduce_ret_r():
-    class Costs:
-        def slippage(self, ts, side, kind):
-            return 0.0001
+class StrictCosts:
+    """P2.1 contract: side is +1/-1, kind market|stop|limit, magnitude >= 0, raises on anything else."""
 
-        def commission(self, units):
-            return 1.0
+    def __init__(self, slip=0.0001, comm=1.0):
+        self.slip, self.comm, self.calls = slip, comm, []
 
+    def slippage(self, ts, side, kind):
+        if side not in (1, -1) or isinstance(side, bool) or kind not in ("market", "stop", "limit"):
+            raise ValueError(f"bad side/kind {side!r}/{kind!r}")
+        self.calls.append((side, kind))
+        return 0.0 if kind == "limit" else self.slip
+
+    def commission(self, units):
+        return self.comm
+
+
+def test_costs_reduce_ret_r_and_use_p21_contract():
     bars = make_bars([FLAT, (1.1000, 1.1030, 1.0995, 1.1020), FLAT])
     base = one(run(cand(), bars))
-    paid = one(run(cand(), bars, costs=Costs()))
+    c = StrictCosts()
+    paid = one(run(cand(), bars, costs=c))
     assert paid["ret_R"] < base["ret_R"] and paid["ret_pips"] < base["ret_pips"]
-    # barriers are re-based on the filled entry, so entry slippage shifts them (it does not shrink a TP win):
-    # 20 pips - 1 pip exit slip - 2 x 1.0/100000 commission (0.2 pip)
-    assert paid["ret_pips"] == pytest.approx(20.0 - 1.0 - 0.2)
-    flat = make_bars([FLAT, FLAT])  # a time exit does pay the entry slip as well
-    assert one(run(cand(), flat, costs=Costs(), horizon=1))["ret_pips"] == pytest.approx(-1.0 - 1.0 - 0.2)
+    # absolute barriers: E = 1.1001, TP 1.1020 (limit, 0 slip) -> 19 pips - 2 x 1.0/100000 (0.2 pip); 1R = 11 pips
     assert paid["entry_price"] == pytest.approx(1.1001)
+    assert paid["ret_pips"] == pytest.approx(19.0 - 0.2) and paid["ret_R"] == pytest.approx(18.8 / 11)
+    assert c.calls == [(1, "market"), (-1, "limit")]
+    # SL exit: stop slippage on the sell side; entry slippage already moved R
+    c = StrictCosts()
+    sl = one(run(cand(), make_bars([FLAT, (1.1000, 1.1005, 1.0985, 1.1000)]), costs=c))
+    assert c.calls == [(1, "market"), (-1, "stop")]
+    assert sl["ret_pips"] == pytest.approx(-(11.0 + 1.0) - 0.2) and sl["ret_R"] == pytest.approx(-12.2 / 11)
+    # time exit pays market slippage on both legs; short mirrors the signs
+    flat = make_bars([FLAT, FLAT])
+    assert one(run(cand(), flat, costs=StrictCosts(), horizon=1))["ret_pips"] == pytest.approx(-2.2)
+    c = StrictCosts()
+    one(run(cand(direction=-1, sl=1.1010, tp=1.0980), flat, costs=c, horizon=1))
+    assert c.calls == [(-1, "market"), (1, "market")]
+
+
+def test_entry_beyond_barrier_is_visible_and_unlabelled():
+    for c, gap in ((cand(), (1.0980, 1.0985, 1.0975, 1.0980)),  # long fills below SL
+                   (cand(), (1.1030, 1.1035, 1.1028, 1.1030)),  # long fills above TP
+                   (cand(direction=-1, sl=1.1010, tp=1.0980), (1.1020, 1.1025, 1.1018, 1.1020))):
+        r = one(run(c, make_bars([FLAT, gap, FLAT])))
+        assert (r["label"], r["exit_reason"], r["censored"]) == (0, "entry_beyond_barrier", False)
+        assert r["ret_R"] is None and r["ret_pips"] is None and r["bars_held"] == 0
+        assert r["t0"] == r["t1"] == T0 + 2 * M5 and r["t0"] > c["known_at"]
+
+
+def test_entry_bar_full_range_checked_after_fill():
+    # barrier touched inside the entry bar itself (its range follows the open fill)
+    r = one(run(cand(), make_bars([FLAT, (1.1000, 1.1025, 1.0995, 1.1020)])))
+    assert (r["exit_reason"], r["bars_held"]) == ("tp", 1)
 
 
 def test_t0_t1_feed_cv_and_uniqueness():
