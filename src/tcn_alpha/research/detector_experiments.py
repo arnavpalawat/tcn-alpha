@@ -211,7 +211,7 @@ def cluster_bootstrap(a: np.ndarray, a_cl: np.ndarray, b: np.ndarray | None = No
 
 
 def compare(test: pl.DataFrame, base: pl.DataFrame | None, *, keys: Mapping[str, object], metrics: Sequence[str] = METRICS,
-            n_boot: int = 2000, seed: int = 0) -> list[dict]:
+            n_boot: int = 2000, seed: int = 0, base_name: str = "placebo") -> list[dict]:
     """One tidy row per (horizon, metric): `test` vs `base` (None = vs zero). Frames are `forward_returns` output."""
     rows = []
     for h in sorted(test["horizon"].unique().to_list()):
@@ -220,7 +220,7 @@ def compare(test: pl.DataFrame, base: pl.DataFrame | None, *, keys: Mapping[str,
         for m in metrics:
             r = cluster_bootstrap(t[m].to_numpy(), t["day"].to_numpy(), None if b is None else b[m].to_numpy(),
                                   None if b is None else b["day"].to_numpy(), n_boot=n_boot, seed=seed)
-            rows.append({**keys, "baseline": "placebo" if base is not None else "zero", "horizon": h, "metric": m, **r})
+            rows.append({**keys, "baseline": base_name if base is not None else "zero", "horizon": h, "metric": m, **r})
     return rows
 
 
@@ -425,3 +425,70 @@ def sweep_experiment(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataF
               "depth_edges": list(DEPTH_EDGES)}
     log_comparisons("p2_6_sweep_outcomes", params, rows, log_path=log_path, enabled=log)
     return rates, obs, pl.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# experiment 6: displacement continuation vs matched non-displacement bars
+
+def match_controls(ba: BarArrays, disp_idx: np.ndarray, disp_dir: np.ndarray, *, n_controls: int = 3, n_atr_buckets: int = 3,
+                   seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Matched controls for displacement bars: random non-displacement bars with the SAME session, ATR[t-1] regime
+    (quantile bucket of all usable bars) and body direction, drawn with replacement from that stratum.
+
+    Returns (control bar idx, owner position in `disp_idx`). Displacements whose stratum holds no candidate get no
+    controls. The ATR quantile edges use the whole sample: a stratification for matching only, never a signal input."""
+    body = ba.mid_c - ba.mid_o
+    usable = np.isfinite(ba.atr_prev) & (ba.atr_prev > 0)
+    edges = np.quantile(ba.atr_prev[usable], np.linspace(0, 1, n_atr_buckets + 1)[1:-1]) if usable.any() else np.array([])
+    bucket = np.searchsorted(edges, ba.atr_prev, side="right")
+    is_disp = np.zeros(len(ba), bool)
+    is_disp[disp_idx] = True
+    strata: dict[tuple, list[int]] = {}
+    for i in np.flatnonzero(usable & ~is_disp & (body != 0)):
+        strata.setdefault((ba.session[i], int(bucket[i]), int(np.sign(body[i]))), []).append(int(i))
+    rng = np.random.default_rng(seed)
+    out_idx, owner = [], []
+    for pos, (i, d) in enumerate(zip(disp_idx, disp_dir)):
+        if not usable[i]:
+            continue
+        pool = strata.get((ba.session[i], int(bucket[i]), int(d)))
+        if pool:
+            out_idx += rng.choice(pool, size=n_controls, replace=True).tolist()
+            owner += [pos] * n_controls
+    return np.array(out_idx, dtype=np.int64), np.array(owner, dtype=np.int64)
+
+
+def displacement_experiment(bars: pl.DataFrame, events: pl.DataFrame, cost_fn: CostFn, *,
+                            horizons: Sequence[int] = (1, 3, 6, 12), n_controls: int = 3, n_atr_buckets: int = 3,
+                            min_n: int = 30, metrics: Sequence[str] = PRIMARY_METRICS, n_boot: int = 2000, seed: int = 0,
+                            log_path: Path | None = None, log: bool = True) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
+    """Forward move after a displacement bar (entry at its close, in its direction: positive = continuation) vs matched
+    non-displacement bars (same session, ATR regime and body direction, entered the same way).
+    Returns (observations with `kind` in {displacement, control}, comparison, match summary dict). Comparisons are
+    all sessions pooled plus each session with >= min_n displacements: displacement vs control (baseline
+    'matched_control') and displacement vs zero (net of cost_fn)."""
+    ba = BarArrays.from_frame(bars)
+    ev = events.filter(pl.col(EV_TYPE) == DISP_TYPE).select(EV_KNOWN, EV_DIR)
+    pos = pl.DataFrame({EV_KNOWN: bars.sort(B_TS)[B_TS], "idx": np.arange(bars.height)})
+    ev = ev.join(pos, on=EV_KNOWN, how="inner", maintain_order="left").filter(pl.col(EV_DIR) != 0)
+    d_idx, d_dir = ev["idx"].to_numpy(), ev[EV_DIR].to_numpy().astype(np.int64)
+    c_idx, owner = match_controls(ba, d_idx, d_dir, n_controls=n_controls, n_atr_buckets=n_atr_buckets, seed=seed)
+    kw = dict(target_pips=5.0)
+    dfr = forward_returns(ba, d_idx, d_dir, horizons, cost_fn, **kw).with_columns(kind=pl.lit("displacement"))
+    cfr = forward_returns(ba, c_idx, d_dir[owner] if len(owner) else owner, horizons, cost_fn, **kw).with_columns(kind=pl.lit("control"))
+    obs = pl.concat([dfr, cfr])
+    summary = {"n_displacement": len(d_idx), "n_matched": int(len(np.unique(owner))), "n_unmatched": len(d_idx) - int(len(np.unique(owner))),
+               "n_controls": len(c_idx)}
+    rows: list[dict] = []
+    for name in ["all", *sorted(dfr["session"].unique().to_list())]:
+        t = dfr if name == "all" else dfr.filter(pl.col("session") == name)
+        c = cfr if name == "all" else cfr.filter(pl.col("session") == name)
+        if t.filter(pl.col("horizon") == horizons[0]).height < min_n:
+            continue
+        keys = {"experiment": "displacement", "session": name}
+        rows += compare(t, c, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed, base_name="matched_control")
+        rows += compare(t, None, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed)
+    params = {"horizons": list(horizons), "n_controls": n_controls, "n_atr_buckets": n_atr_buckets, "min_n": min_n,
+              "metrics": list(metrics), "n_boot": n_boot, "seed": seed}
+    log_comparisons("p2_6_displacement", params, rows, log_path=log_path, enabled=log)
+    return obs, pl.DataFrame(rows), summary
