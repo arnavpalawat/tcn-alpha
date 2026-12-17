@@ -116,3 +116,116 @@ def split_usable(labelled: pl.DataFrame) -> tuple[pl.DataFrame, dict[str, int]]:
     if rest["ret_R"].null_count():
         raise AssertionError("usable rows must have ret_R")
     return rest, counts
+
+
+# ---- engine replay and label-vs-engine consistency ----------------------------------------------
+class CandidateStrategy:
+    """Takes every candidate as a market trade at its absolute SL/TP; closes it after `horizon` bars.
+
+    The decision bar of a candidate is the bar BEFORE the first bar opening at/after `known_at` (the same
+    entry bar the labeller picks), so the order fills at that bar's open. Candidates whose entry bar is
+    the first bar of the data have no decision bar and are not traded."""
+
+    def __init__(self, cands: pl.DataFrame, open_us: np.ndarray, horizon: int, units: float) -> None:
+        self.horizon, self.units = horizon, units
+        dec = np.searchsorted(open_us, cands["known_at"].dt.epoch("us").to_numpy(), side="left") - 1
+        self.by_bar: dict[int, list[tuple]] = {}
+        rows = zip(cands["candidate_id"], cands["direction"], cands["sl"], cands["tp"])
+        for i, (cid, d, sl, tp) in zip(dec, rows):
+            if i >= 0:
+                self.by_bar.setdefault(int(i), []).append((cid, int(d), float(sl), float(tp)))
+        self.n = -1
+        self.first_seen: dict[str, int] = {}
+        self.closing: set[str] = set()
+
+    def on_bar(self, bar, broker) -> None:
+        self.n += 1
+        for p in broker.positions():
+            held_from = self.first_seen.setdefault(p.id, self.n)  # first bar after the entry fill
+            if self.n - held_from + 1 >= self.horizon and p.id not in self.closing:
+                self.closing.add(p.id)
+                broker.close_position(p.id)  # fills at the next bar's open
+        for cid, d, sl, tp in self.by_bar.get(self.n, ()):
+            broker.submit(Order(side=d, units=self.units, type="market", sl=sl, tp=tp, tag=cid))
+
+
+def engine_ledger(cands: pl.DataFrame, bars, s5: pl.DataFrame | None, cfg: BaselineConfig, costs=None):
+    """Replay `cands` through run_backtest (one run per tf). Returns (ledger with r_multiple, rejected tags)."""
+    check_candidates(cands)
+    parts, rejected = [], []
+    for tf in cands["tf"].unique(maintain_order=True):
+        b = _bars_for(bars, tf)
+        sub = cands.filter(pl.col("tf") == tf)
+        strat = CandidateStrategy(sub, b["ts_open"].dt.epoch("us").to_numpy(), cfg.horizon, cfg.units)
+        res = run_backtest(b, strat, s5=s5, cost_model=costs, close_at_end=True)
+        parts.append(res.trades)
+        rejected += [o.tag for o, _ in res.rejected]
+    return pl.concat(parts), rejected
+
+
+_ENGINE_CLASS = {"stop_loss": "sl", "take_profit": "tp", "close": "time", "end_of_data": "censored"}
+
+
+@dataclass(frozen=True)
+class ConsistencyReport:
+    n_compared: int
+    n_barrier: int  # tp/sl exits compared
+    n_time: int  # time exits compared
+    n_rejected: int  # entry_beyond_barrier rows the engine also refused
+    max_abs_dR_barrier: float
+    max_abs_dR_time: float
+    mismatches: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.mismatches
+
+
+def check_label_engine(labelled: pl.DataFrame, bars, s5: pl.DataFrame | None, cfg: BaselineConfig, costs=None,
+                       *, tol_R: float = 1e-6, time_tol_R: float = 1e-6, raise_on_mismatch: bool = True,
+                       ) -> ConsistencyReport:
+    """Assert label_candidates and run_backtest agree on the same candidates.
+
+    Compared per candidate: entry price, outcome class (tp/sl/time) and net R. Barrier exits must match to
+    `tol_R`. Time exits fill at the next bar's open in the engine and at the bar's close in the label, so
+    they match to `time_tol_R` only where bars are contiguous; loosen it for real data (weekend gaps).
+    `entry_beyond_barrier` labels must be exactly the orders the engine rejects. Censored rows and
+    candidates entering on the first bar of the data are not comparable and are skipped."""
+    ledger, rejected = engine_ledger(labelled.select(*CAND_REQUIRED), bars, s5, cfg, costs)
+    first_open = {tf: _bars_for(bars, tf)["ts_open"].min() for tf in labelled["tf"].unique()}
+    eng = {r["tag"]: r for r in ledger.iter_rows(named=True)}
+    rej = set(rejected)
+    bad: list[str] = []
+    nb = nt = nr = 0
+    dr_b = dr_t = 0.0
+    for r in labelled.iter_rows(named=True):
+        cid, why = r["candidate_id"], r["exit_reason"]
+        if r["censored"] or r["t0"] is None or r["entry_ts"] == first_open[r["tf"]]:
+            continue
+        if why == "entry_beyond_barrier":
+            nr += 1
+            if cid not in rej or cid in eng:
+                bad.append(f"{cid}: label says entry_beyond_barrier, engine did not reject")
+            continue
+        e = eng.get(cid)
+        if e is None:
+            bad.append(f"{cid}: label {why} but no engine trade (rejected={cid in rej})")
+            continue
+        cls = _ENGINE_CLASS[e["exit_reason"]]
+        dr = abs(e["r_multiple"] - r["ret_R"])
+        if cls != why:
+            bad.append(f"{cid}: outcome label={why} engine={cls}")
+        if abs(e["entry_price"] - r["entry_price"]) > 1e-9:
+            bad.append(f"{cid}: entry price label={r['entry_price']} engine={e['entry_price']}")
+        if why == "time":
+            nt, dr_t = nt + 1, max(dr_t, dr)
+            if dr > time_tol_R:
+                bad.append(f"{cid}: time-exit R differs by {dr:.3g}")
+        else:
+            nb, dr_b = nb + 1, max(dr_b, dr)
+            if dr > tol_R:
+                bad.append(f"{cid}: barrier R differs by {dr:.3g}")
+    rep = ConsistencyReport(nb + nt, nb, nt, nr, dr_b, dr_t, tuple(bad))
+    if bad and raise_on_mismatch:
+        raise AssertionError(f"label/engine drift on {len(bad)} candidate(s): {bad[:5]}")
+    return rep

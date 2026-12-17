@@ -50,6 +50,40 @@ def cand(bars, dec, cid, d=1, sl=-10, tp=10, extra=None):
             "tp": ref + d * abs(tp) * PIP, "warmup": False, **(extra or {})}
 
 
+def make_world(seed, n_days=60, n_cand=80, drift=0.0, horizon=24, sl_pips=8, tp_pips=16, spread=0.8):
+    """Contiguous M5 random-walk market (open == previous close), killzone candidates and, with drift > 0,
+    a planted edge: `drift` pips per bar in the candidate's direction for `horizon` bars after its decision bar."""
+    rng = np.random.default_rng(seed)
+    start = dt.datetime(2015, 1, 5, tzinfo=UTC)
+    n = n_days * 288
+    closes_ts = pl.Series([start + (i + 1) * M5 for i in range(n)], dtype=pl.Datetime("us", "UTC"))
+    kz = bl.killzone_labels(closes_ts).to_numpy()
+    elig = np.flatnonzero((kz != "none") & (np.arange(n) >= 300) & (np.arange(n) < n - horizon - 5))
+    picked: list[int] = []
+    for i in rng.permutation(elig):
+        if len(picked) < n_cand and all(abs(i - j) >= 3 * horizon for j in picked):
+            picked.append(int(i))
+    dec = np.array(sorted(picked))
+    dirs = rng.choice([-1, 1], size=len(dec))
+    rets = rng.normal(0, 1.5 * PIP, n)
+    for i, d in zip(dec, dirs):
+        rets[i + 1 : i + 1 + horizon] += d * drift * PIP
+    c = 1.1 + np.cumsum(rets)
+    o = np.concatenate([[1.1], c[:-1]])
+    h = np.maximum(o, c) + np.abs(rng.normal(0, 0.5 * PIP, n))
+    l = np.minimum(o, c) - np.abs(rng.normal(0, 0.5 * PIP, n))
+    bars = to_bars(o, h, l, c, start, spread * PIP)
+    rows = []
+    for j, (i, d) in enumerate(zip(dec, dirs)):
+        r = cand(bars, int(i), f"c{j:04d}", int(d), sl_pips, tp_pips, extra={"killzone": str(kz[i])})
+        p3 = c[i - 6]
+        near = p3 - 3 * PIP if d == 1 else p3 + 3 * PIP
+        r.update(s3_at=bars["ts_close"][int(i) - 6], zone_top=near if d == 1 else near + 4 * PIP,
+                 zone_bottom=near - 4 * PIP if d == 1 else near)
+        rows.append(r)
+    return bars, frame(rows)
+
+
 def frame(rows):
     return pl.DataFrame(rows).with_columns(pl.col("known_at").dt.cast_time_unit("us"))
 
@@ -78,3 +112,25 @@ def test_excludes_censored_warmup_and_entry_beyond_barrier():
     usable, counts = bl.split_usable(lab)
     assert usable["candidate_id"].to_list() == ["ok"]
     assert counts == {"warmup": 1, "null_t0_t1": 1, "censored": 1, "entry_beyond_barrier": 1}
+
+
+# ---- label vs engine ----------------------------------------------------------------------------
+def test_label_and_engine_agree_on_synthetic_candidates():
+    bars, cands = make_world(3, n_days=30, n_cand=40)
+    cfg = bl.BaselineConfig(horizon=24)
+    lab = bl.label_set(cands, bars, None, cfg, FixedCosts())
+    rep = bl.check_label_engine(lab, bars, None, cfg, FixedCosts())
+    assert rep.ok and rep.n_barrier > 5 and rep.n_time > 0  # both exit kinds were actually compared
+    assert rep.max_abs_dR_barrier < 1e-6 and rep.max_abs_dR_time < 1e-6
+
+
+def test_consistency_check_catches_drift():
+    bars, cands = make_world(3, n_days=30, n_cand=20)
+    cfg = bl.BaselineConfig(horizon=24)
+    lab = bl.label_set(cands, bars, None, cfg, FixedCosts())
+    tampered = lab.with_columns(pl.when(pl.col("candidate_id") == "c0000").then(pl.col("ret_R") + 0.5)
+                                .otherwise(pl.col("ret_R")).alias("ret_R"))
+    with pytest.raises(AssertionError, match="drift"):
+        bl.check_label_engine(tampered, bars, None, cfg, FixedCosts())
+    with pytest.raises(AssertionError, match="drift"):  # engine and label priced with different costs
+        bl.check_label_engine(lab, bars, None, cfg, FixedCosts(market=1.0 * PIP))
