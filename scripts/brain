@@ -933,9 +933,11 @@ def cmd_hook_precommit(a):
     if branch == BRANCH:
         return
     def block(msg):
-        print(f"brain pre-commit: {msg}\n(bypass once with BRAIN_SKIP=1 git commit ...)",
+        print(f"brain pre-commit: {msg}\n(humans only: BRAIN_SKIP=1 bypasses; agents never use it)",
               file=sys.stderr)
         raise SystemExit(1)
+    if branch in PROTECTED_BRANCHES and worktree_git_path("MERGE_HEAD").exists():
+        return  # integrator finishing a merge (user-approved role); the merged branch was checked
     if branch in PROTECTED_BRANCHES:
         block(f"no direct commits on `{branch}`. Work on a feature branch:\n"
               f"  git worktree add .worktrees/<slug> -b feat/<slug> {branch}")

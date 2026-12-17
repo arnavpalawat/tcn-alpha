@@ -210,6 +210,27 @@ class BrainTest(BrainCase):
         self.assertIn("no direct commits on `main`", r.stderr)
         self.sh("git", "commit", "-qm", "x", env={"BRAIN_SKIP": "1"})
 
+    def test_merge_commit_on_main_allowed_direct_commit_blocked(self):
+        wt = self.feature(files=("shared.txt",))
+        (self.repo / "shared.txt").write_text("base\n")
+        self.sh("git", "add", "shared.txt")
+        self.sh("git", "commit", "-qm", "base", env={"BRAIN_SKIP": "1"})
+        (wt / "shared.txt").write_text("feature\n")
+        self.sh("git", "add", "-A", cwd=wt)
+        self.sh("git", "commit", "-qm", "feature side", cwd=wt)
+        (self.repo / "shared.txt").write_text("main side\n")
+        self.sh("git", "commit", "-qam", "main side", env={"BRAIN_SKIP": "1"})
+        r = self.sh("git", "merge", "-q", "feat/x", check=False)
+        self.assertNotEqual(r.returncode, 0)  # conflict
+        (self.repo / "shared.txt").write_text("resolved\n")
+        self.sh("git", "add", "shared.txt")
+        self.sh("git", "commit", "-qm", "Merge feat/x")  # integrator resolution passes
+        (self.repo / "y.txt").write_text("y\n")
+        self.sh("git", "add", "y.txt")
+        r = self.sh("git", "commit", "-qm", "y", check=False)
+        self.assertIn("no direct commits on `main`", r.stderr)
+        self.assertIn("humans only", r.stderr)
+
     def test_precommit_requires_claim(self):
         wt = self.tmp / "unclaimed"
         self.sh("git", "worktree", "add", "-q", str(wt), "-b", "feat/unclaimed")
