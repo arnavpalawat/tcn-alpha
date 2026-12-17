@@ -710,7 +710,7 @@ def cmd_wp_start(a):
         if status != "ready" and not a.force:
             raise BrainError(f"{a.id} is {status}" + (f" (waits on {', '.join(blockers)})" if blockers else "")
                              + ". Pass --force --reason '...' only if the user allowed starting early.")
-        if a.force and status != "ready" and not a.reason:
+        if a.force and not a.reason:
             raise BrainError("--force needs --reason")
         if a.adopt:
             if not any(a.adopt in l for l in doc.items("Active Work")):
@@ -725,7 +725,7 @@ def cmd_wp_start(a):
                 branch = a.branch or f"wp/{slug}"
                 path = main_root() / ".worktrees" / slug
             files = [norm(x) for x in w["paths"]]
-            cid = add_claim(doc, f"{a.id}: {w['title']}", files, agent, branch, False)
+            cid = add_claim(doc, f"{a.id}: {w['title']}", files, agent, branch, a.force)
             if path is not None:
                 git("worktree", "add", "-q", str(path), "-b", branch, a.base)
         st["wps"][a.id] = {"status": "active", "agent": agent, "branch": branch, "claim": cid,

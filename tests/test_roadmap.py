@@ -114,6 +114,13 @@ class RoadmapTest(BrainCase):
         self.assertEqual(self.state()["wps"]["C"]["forced"], "user said build early")
         self.assertNotIn("B", self.state()["wps"])  # failed starts leave no state
 
+    def test_force_overrides_claim_overlap_with_reason(self):
+        self.brain("claim", "broad", "--files", "src", "--agent", "other")
+        r = self.brain("wp", "start", "A", "--agent", "a1", check=False)
+        self.assertEqual(r.returncode, 3)
+        self.assertFalse((self.repo / ".worktrees" / "a").exists())  # no worktree on failure
+        self.brain("wp", "start", "A", "--agent", "a1", "--force", "--reason", "owner messaged")
+
     def test_full_handoff_chain(self):
         err = self.finish("A", "a", "a1")
         msgs = self.messages()
