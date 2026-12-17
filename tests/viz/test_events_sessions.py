@@ -3,8 +3,8 @@ import datetime as dt
 import polars as pl
 import pytest
 
-from smc_ml.viz.events import parse_events
-from smc_ml.viz.sessions import EXAMPLE_D11, Window, intervals
+from tcn_alpha.viz.events import parse_events
+from tcn_alpha.viz.sessions import EXAMPLE_D11, Window, intervals
 
 UTC = dt.timezone.utc
 

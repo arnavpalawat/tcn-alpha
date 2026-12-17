@@ -2,9 +2,9 @@ import math
 
 import pytest
 
-from smc_ml.smc.core import run_detector
-from smc_ml.smc.dealing_range import FEATURES, DealingRange
-from smc_ml.smc.testing import assert_detector_contract, make_bars, random_bars
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.dealing_range import FEATURES, DealingRange
+from tcn_alpha.smc.testing import assert_detector_contract, make_bars, random_bars
 
 # Base (same shape as test_swings): int n=2 gives a swing high 1.10 (anchor 4, known 6) and a swing low 0.99
 # (anchor 8, known 10), so the range [0.99, 1.10] forms at idx 10.
@@ -57,7 +57,7 @@ def test_pd_pos_at_low_eq_high_and_beyond(close, pd, clipped, inside):
 
 
 def test_atr_scaled_features_use_prior_atr():
-    from smc_ml.smc.indicators import ATR
+    from tcn_alpha.smc.indicators import ATR
     bars, r, _, _ = run(H, L, with_close(1.06))
     a = ATR(3)
     for row in bars.head(10).iter_rows(named=True):

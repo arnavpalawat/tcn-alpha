@@ -4,10 +4,10 @@ import math
 import polars as pl
 import pytest
 
-from smc_ml.data import news
-from smc_ml.smc.core import run_detector
-from smc_ml.smc.sessions import SessionFeatures
-from smc_ml.smc.testing import assert_detector_contract, make_bars, random_bars
+from tcn_alpha.data import news
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.sessions import SessionFeatures
+from tcn_alpha.smc.testing import assert_detector_contract, make_bars, random_bars
 
 UTC = dt.timezone.utc
 FLAT = (1.1000, 1.1005, 1.0995, 1.1000)  # TR 0.0010

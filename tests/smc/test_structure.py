@@ -2,12 +2,12 @@ import math
 
 import pytest
 
-from smc_ml.smc.core import run_detector
-from smc_ml.smc.displacement import Displacement
-from smc_ml.smc.indicators import ATR
-from smc_ml.smc.structure import MarketStructure
-from smc_ml.smc.swings import SwingPivots
-from smc_ml.smc.testing import assert_detector_contract, make_bars, random_bars
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.displacement import Displacement
+from tcn_alpha.smc.indicators import ATR
+from tcn_alpha.smc.structure import MarketStructure
+from tcn_alpha.smc.swings import SwingPivots
+from tcn_alpha.smc.testing import assert_detector_contract, make_bars, random_bars
 
 W = 0.0001  # wick padding around each close
 

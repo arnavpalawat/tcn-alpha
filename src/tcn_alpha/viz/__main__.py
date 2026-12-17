@@ -1,4 +1,4 @@
-"""python -m smc_ml.viz --tf M15 --start 2010-03-01 --end 2010-03-03 --out chart.html [--events ev.parquet] [--state-updates up.parquet]
+"""python -m tcn_alpha.viz --tf M15 --start 2010-03-01 --end 2010-03-03 --out chart.html [--events ev.parquet] [--state-updates up.parquet]
 
 Bars come from data/bars/oanda/<INSTRUMENT>/<TF>/<YYYY>.parquet (or --bars FILE). Dates are UTC.
 Killzone shading: --sessions "London KZ=02:00-05:00" (NY clock; repeatable). No default table (D7 open).
@@ -12,11 +12,11 @@ from pathlib import Path
 
 import polars as pl
 
-from smc_ml.config import data_dir
-from smc_ml.data.bars import bars_path
-from smc_ml.viz.chart import render
-from smc_ml.viz.events import to_utc
-from smc_ml.viz.sessions import Window
+from tcn_alpha.config import data_dir
+from tcn_alpha.data.bars import bars_path
+from tcn_alpha.viz.chart import render
+from tcn_alpha.viz.events import to_utc
+from tcn_alpha.viz.sessions import Window
 
 
 def load_bars(args, t0, t1) -> pl.DataFrame:
@@ -38,7 +38,7 @@ def parse_window(s: str, tz: str) -> Window:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m smc_ml.viz", description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(prog="python -m tcn_alpha.viz", description=__doc__.splitlines()[0])
     p.add_argument("--tf", required=True)
     p.add_argument("--start", required=True)
     p.add_argument("--end", required=True, help="inclusive instant (UTC)")

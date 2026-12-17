@@ -1,4 +1,4 @@
-# smc-ml
+# tcn-alpha
 
 A small, interpretable machine-learning system for trading **EURUSD**. It uses Smart Money Concepts
 (SMC/ICT) as its vocabulary and tries to prove, with rigorous statistics, whether those concepts
@@ -76,10 +76,10 @@ Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain
 
 | Path | What |
 |---|---|
-| `src/smc_ml/data/` | OANDA client, raw store, candles, bars, QA, news, splits + holdout guard |
-| `src/smc_ml/smc/` | Detector framework (`core.py`, `testing.py`) and the causal detectors |
-| `src/smc_ml/validation/` | Trial log, purged walk-forward CV, DSR/PBO/SPA, synthetic harness checks |
-| `src/smc_ml/viz/` | Chart viewer: bars plus detector events, drawn at `known_at` |
+| `src/tcn_alpha/data/` | OANDA client, raw store, candles, bars, QA, news, splits + holdout guard |
+| `src/tcn_alpha/smc/` | Detector framework (`core.py`, `testing.py`) and the causal detectors |
+| `src/tcn_alpha/validation/` | Trial log, purged walk-forward CV, DSR/PBO/SPA, synthetic harness checks |
+| `src/tcn_alpha/viz/` | Chart viewer: bars plus detector events, drawn at `known_at` |
 | `docs/PLAN.md` | Master plan: architecture, model, anti-overfitting stack, phases |
 | `docs/smc-spec.md` | Detector spec: causal rules, parameters, settled user decisions |
 | `docs/ROADMAP.md`, `docs/roadmap.toml` | Work packages, dependencies, gates |
@@ -95,9 +95,9 @@ pip install -e ".[dev]"
 cp .env.template .env               # add OANDA practice credentials
 python -m pytest -q                 # full test suite
 
-smc-data download ...               # fetch raw OANDA S5 candles (resumable); see `smc-data -h`
-smc-data build ...                  # decode raw days into monthly parquet
-python -m smc_ml.viz --tf M15 --start 2010-03-01 --end 2010-03-03 --out chart.html
+tcn-data download ...               # fetch raw OANDA S5 candles (resumable); see `tcn-data -h`
+tcn-data build ...                  # decode raw days into monthly parquet
+python -m tcn_alpha.viz --tf M15 --start 2010-03-01 --end 2010-03-03 --out chart.html
 ```
 
 Market data lives in the git-ignored `data/` directory, shared by all worktrees.

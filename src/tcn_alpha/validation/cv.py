@@ -39,7 +39,7 @@ from dataclasses import dataclass
 
 import polars as pl
 
-from smc_ml.data import splits
+from tcn_alpha.data import splits
 
 ZERO = dt.timedelta(0)
 

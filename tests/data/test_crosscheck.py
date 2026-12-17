@@ -3,7 +3,7 @@ import datetime as dt
 import polars as pl
 import pytest
 
-from smc_ml.data import crosscheck
+from tcn_alpha.data import crosscheck
 
 UTC = dt.timezone.utc
 

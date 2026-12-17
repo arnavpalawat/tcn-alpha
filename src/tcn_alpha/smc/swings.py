@@ -35,8 +35,8 @@ import math
 from collections import deque
 from dataclasses import dataclass, field
 
-from smc_ml.smc.core import Bar, Detector, Event, Step
-from smc_ml.smc.indicators import ATR
+from tcn_alpha.smc.core import Bar, Detector, Event, Step
+from tcn_alpha.smc.indicators import ATR
 
 _NAN = math.nan
 

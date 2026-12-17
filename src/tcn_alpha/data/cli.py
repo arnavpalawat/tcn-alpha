@@ -1,9 +1,9 @@
-"""smc-data: phase 0 data pipeline CLI.
+"""tcn-data: phase 0 data pipeline CLI.
 
-  smc-data download --start 2010-01-01 [--end YYYY-MM-DD] [--instruments EUR_USD,...]
-  smc-data build    --start 2010-01-01 [--end ...]      raw -> monthly candle parquet
-  smc-data bars     --start 2010-01-01 [--end ...]      candles -> M1..W bars, per year
-  smc-data qa       --start 2010-01-01 [--end ...]      QA report -> data/qa/
+  tcn-data download --start 2010-01-01 [--end YYYY-MM-DD] [--instruments EUR_USD,...]
+  tcn-data build    --start 2010-01-01 [--end ...]      raw -> monthly candle parquet
+  tcn-data bars     --start 2010-01-01 [--end ...]      candles -> M1..W bars, per year
+  tcn-data qa       --start 2010-01-01 [--end ...]      QA report -> data/qa/
 Dates are UTC; --end is exclusive and defaults to today (only closed days are fetched).
 """
 
@@ -14,7 +14,7 @@ import datetime as dt
 import sys
 import time
 
-from smc_ml.config import OandaSettings, data_dir
+from tcn_alpha.config import OandaSettings, data_dir
 
 DEFAULT_INSTRUMENTS = "EUR_USD,GBP_USD,USD_JPY"
 
@@ -35,8 +35,8 @@ def log(msg: str) -> None:
 
 
 def cmd_download(args) -> int:
-    from smc_ml.data import raw
-    from smc_ml.data.oanda import OandaClient
+    from tcn_alpha.data import raw
+    from tcn_alpha.data.oanda import OandaClient
 
     client = OandaClient(OandaSettings.load(), max_rps=args.rps)
     root = data_dir()
@@ -56,7 +56,7 @@ def cmd_download(args) -> int:
 
 
 def cmd_build(args) -> int:
-    from smc_ml.data import candles
+    from tcn_alpha.data import candles
 
     root = data_dir()
     for inst in args.instruments.split(","):
@@ -71,7 +71,7 @@ def _years(args) -> list[int]:
 
 
 def cmd_bars(args) -> int:
-    from smc_ml.data import bars
+    from tcn_alpha.data import bars
 
     for inst in args.instruments.split(","):
         for year in _years(args):
@@ -80,7 +80,7 @@ def cmd_bars(args) -> int:
 
 
 def cmd_qa(args) -> int:
-    from smc_ml.data import qa_report
+    from tcn_alpha.data import qa_report
 
     for inst in args.instruments.split(","):
         summ = qa_report.run(data_dir(), inst, _years(args), args.gran)
@@ -89,7 +89,7 @@ def cmd_qa(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="smc-data", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(prog="tcn-data", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp):

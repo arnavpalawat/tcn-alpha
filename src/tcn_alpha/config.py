@@ -2,7 +2,7 @@
 
 All worktrees resolve to the *main checkout* root, so there is one `data/`
 and one `.env` no matter which branch an agent works on.
-Overrides: SMC_ML_ROOT (repo root), SMC_ML_DATA (data directory).
+Overrides: TCN_ALPHA_ROOT (repo root), TCN_ALPHA_DATA (data directory); legacy SMC_ML_* names are still read.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ OANDA_BASE_URLS = {
 
 def repo_root(start: Path | None = None) -> Path:
     """Main checkout root, also when called from inside a git worktree."""
-    if env := os.environ.get("SMC_ML_ROOT"):
+    if env := (os.environ.get("TCN_ALPHA_ROOT") or os.environ.get("SMC_ML_ROOT")):
         return Path(env).resolve()
     here = (start or Path(__file__)).resolve()
     for d in [here, *here.parents]:
@@ -41,7 +41,7 @@ def repo_root(start: Path | None = None) -> Path:
 
 
 def data_dir() -> Path:
-    if env := os.environ.get("SMC_ML_DATA"):
+    if env := (os.environ.get("TCN_ALPHA_DATA") or os.environ.get("SMC_ML_DATA")):
         return Path(env).resolve()
     return repo_root() / "data"
 

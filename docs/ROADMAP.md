@@ -1,4 +1,4 @@
-# smc-ml Roadmap: running the phases with concurrent agents
+# tcn-alpha Roadmap: running the phases with concurrent agents
 
 > Status: v1, 2026-12-17. This page covers **how and when** agents work in parallel, and how each finished
 > piece hands off to the next. *What* is being built is in `docs/PLAN.md` (phases, model, gates) and
@@ -74,7 +74,7 @@ wave 17: G5 → 18: P6.1 (2–3 months) → 19: G6 → 20: P7.1 → 21: G7
 | Stage | Agents | Why |
 |---|---|---|
 | Waves 1–3 (now) | **3**: data, validation, detector framework (+ news split off from data) | Bars (P0.4) are the main fan-out point. Validation needs no data at all. |
-| Waves 4–6 | **5–6**: one per detector lane + data finishing QA + validation finishing P3.4. Live (L.1) gets its own agent if there's capacity. | Peak parallelism. Detector lanes touch disjoint files (`src/smc_ml/smc/<name>.py`). |
+| Waves 4–6 | **5–6**: one per detector lane + data finishing QA + validation finishing P3.4. Live (L.1) gets its own agent if there's capacity. | Peak parallelism. Detector lanes touch disjoint files (`src/tcn_alpha/smc/<name>.py`). |
 | Waves 7–10 | **3–4**: labels, backtest, research, live | Narrows to the setup → label → baseline chain |
 | Waves 12–16 | **2–3**: GBM and net in parallel, then ensemble | Modal runner (P4.6) is already built by now |
 | Waves 17+ | **1** live agent + integrator | Mostly waiting on real time |
@@ -133,5 +133,5 @@ Record each one with `scripts/brain decide --key <K> "<choice and why>"`. Also u
 ## 9. State at time of writing
 
 - The primary data source is now **OANDA S5 bid/ask** (on feat/data; not yet recorded as a brain decision).
-- `claude-plan` is doing P0.1–P0.4 on `feat/data` (scaffold, OANDA client, decode, bars). Its claim covers all of `src/smc_ml`, and it has been asked to narrow it so other lanes can claim subpackages.
+- `claude-plan` is doing P0.1–P0.4 on `feat/data` (scaffold, OANDA client, decode, bars). Its claim covers all of `src/tcn_alpha`, and it has been asked to narrow it so other lanes can claim subpackages.
 - H.1 (merge pending branches into main) is waiting for the user.

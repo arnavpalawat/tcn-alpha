@@ -1,6 +1,6 @@
 import pytest
 
-from smc_ml.data import cli
+from tcn_alpha.data import cli
 
 
 def test_rejects_inverted_range():

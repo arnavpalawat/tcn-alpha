@@ -4,7 +4,7 @@ import random
 import polars as pl
 import pytest
 
-from smc_ml.data import bars, candles
+from tcn_alpha.data import bars, candles
 
 UTC = dt.timezone.utc
 

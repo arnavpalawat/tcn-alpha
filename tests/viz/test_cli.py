@@ -1,6 +1,6 @@
 import pytest
 
-from smc_ml.viz.__main__ import main, parse_window
+from tcn_alpha.viz.__main__ import main, parse_window
 
 
 def test_cli_renders_from_files(bars, events, tmp_path):

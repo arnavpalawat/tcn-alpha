@@ -7,7 +7,7 @@ from pathlib import Path
 
 import polars as pl
 
-from smc_ml.data import candles, qa
+from tcn_alpha.data import candles, qa
 
 
 def run(root: Path, instrument: str, years: list[int], granularity: str = "S5") -> pl.DataFrame:

@@ -1,4 +1,4 @@
-# AGENTS.md — smc-ml
+# AGENTS.md — tcn-alpha
 
 Every agent (Claude Code, Codex, subagents, cloud sessions) works here like a SWE on a team:
 its own branch, shared knowledge, explicit hand-offs. The shared knowledge is **the brain**.
@@ -40,7 +40,7 @@ scripts/brain claim "build OHLCV loader" --files src/data/ tests/data/ --agent <
 
 **3. Work on your own branch, in your own worktree**
 ```sh
-git worktree add .worktrees/<slug> -b feat/<slug> main   # run from the smc-ml root; .worktrees/ is git-ignored
+git worktree add .worktrees/<slug> -b feat/<slug> main   # run from the tcn-alpha root; .worktrees/ is git-ignored
 ```
 - Never work directly on `main`. Keep commits atomic and feature-scoped (see your global rules).
 - Stay inside your claimed paths. If you need to change something outside them, especially a

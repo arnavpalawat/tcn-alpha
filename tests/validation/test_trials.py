@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from smc_ml.validation import trials
+from tcn_alpha.validation import trials
 
 
 @pytest.fixture
@@ -47,7 +47,7 @@ def test_append_only_prefix_preserved(log):
 
 
 def test_default_path_uses_data_dir(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMC_ML_DATA", str(tmp_path))
+    monkeypatch.setenv("TCN_ALPHA_DATA", str(tmp_path))
     trials.log_trial("a", {}, code_version="v")
     assert (tmp_path / "trials" / "trials.jsonl").exists()
     assert trials.count_trials() == 1
@@ -74,7 +74,7 @@ def test_torn_line_is_skipped_and_not_glued(log):
 _WORKER = """
 import sys
 from pathlib import Path
-from smc_ml.validation import trials
+from tcn_alpha.validation import trials
 path, wid, n = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 for i in range(n):
     trials.log_trial("c", {"w": wid, "i": i}, returns=[0.0] * 200, code_version="v", log_path=path)

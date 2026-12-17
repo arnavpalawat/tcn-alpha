@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from smc_ml.data import bars, candles
+from tcn_alpha.data import bars, candles
 
 GAP_MINUTES = 30
 SPIKE_MIN_PIPS = 5.0

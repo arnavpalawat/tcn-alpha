@@ -4,9 +4,9 @@ import datetime as dt
 import polars as pl
 import pytest
 
-from smc_ml.smc.core import Detector, Event, StateUpdate, Step, join_known_at, run_detector
-from smc_ml.smc.indicators import ATR
-from smc_ml.smc.testing import (T0, assert_detector_contract, check_t1, check_t4, check_t5, fold_state, make_bars,
+from tcn_alpha.smc.core import Detector, Event, StateUpdate, Step, join_known_at, run_detector
+from tcn_alpha.smc.indicators import ATR
+from tcn_alpha.smc.testing import (T0, assert_detector_contract, check_t1, check_t4, check_t5, fold_state, make_bars,
                                 random_bars)
 
 UTC = dt.timezone.utc

@@ -1,14 +1,14 @@
 """P3.4 / gate G3: the validation harness finds a planted edge, rejects noise, and purging matters.
 
-All state lives in tmp dirs: SMC_ML_DATA/SMC_ML_ROOT are redirected for every test (autouse),
+All state lives in tmp dirs: TCN_ALPHA_DATA/TCN_ALPHA_ROOT are redirected for every test (autouse),
 trial logs are explicit tmp paths, and nothing here calls splits.unseal or purpose="holdout".
 """
 
 import numpy as np
 import pytest
 
-from smc_ml import config
-from smc_ml.validation import stats, synthetic, trials
+from tcn_alpha import config
+from tcn_alpha.validation import stats, synthetic, trials
 
 EDGE = 0.2
 NOISE_SEEDS = range(10)
@@ -17,8 +17,8 @@ EDGE_SEEDS = range(8)
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch, tmp_path):
-    monkeypatch.setenv("SMC_ML_DATA", str(tmp_path / "data"))
-    monkeypatch.setenv("SMC_ML_ROOT", str(tmp_path / "root"))
+    monkeypatch.setenv("TCN_ALPHA_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("TCN_ALPHA_ROOT", str(tmp_path / "root"))
 
 
 @pytest.fixture(scope="module")
