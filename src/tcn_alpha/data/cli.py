@@ -95,7 +95,8 @@ def _crosscheck_hours(args) -> list[dt.datetime]:
     from tcn_alpha.data import crosscheck
 
     weeks = crosscheck.sample_weeks(range(args.start.year, args.end.year + 1), until=args.end)
-    days = [w + dt.timedelta(days=i) for w in weeks for i in range(5)] + [dt.date.fromisoformat(d) for d in args.extra_days]
+    # Tuesday and Thursday of each seeded week: small enough to respect Dukascopy's throttling
+    days = [w + dt.timedelta(days=i) for w in weeks for i in (1, 3)] + [dt.date.fromisoformat(d) for d in args.extra_days]
     return [dt.datetime(d.year, d.month, d.day, h, tzinfo=dt.timezone.utc) for d in sorted(set(days)) for h in range(24)]
 
 
@@ -170,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         common(sp)
         sp.add_argument("--symbol", default="EURUSD")
         sp.add_argument("--extra-days", nargs="*", default=["2010-12-09", "2010-07-12", "2010-10-07"])
-        sp.add_argument("--rps", type=float, default=1.0)
+        sp.add_argument("--rps", type=float, default=0.2)
         sp.set_defaults(fn=fn)
 
     args = p.parse_args(argv)

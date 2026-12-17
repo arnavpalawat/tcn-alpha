@@ -50,7 +50,7 @@ def test_downloader_stops_politely_and_resumes(tmp_path):
 
     with pytest.raises(RuntimeError, match="stopping politely"):
         dukascopy.download_hours(tmp_path, "EURUSD", [H], transport=refusing, sleep=lambda s: None)
-    assert len(calls) == 3
+    assert len(calls) == 5
 
     ok = lambda url, headers, timeout: (200, {}, blob([(0, 143045, 143038, 1.0, 1.0)]))  # noqa: E731
     assert dukascopy.download_hours(tmp_path, "EURUSD", [H], transport=ok, sleep=lambda s: None)["fetched"] == 1
@@ -63,3 +63,13 @@ def test_real_file_if_present():
         pytest.skip("reference file not downloaded")
     t = dukascopy.decode(p.read_bytes(), "EURUSD", H)
     assert t.height == 1518 and (t["ask"] >= t["bid"]).all() and t["ts"].is_sorted()
+
+
+def test_timeouts_count_as_refusals(tmp_path):
+    import urllib.error
+
+    def timing_out(url, headers, timeout):
+        raise urllib.error.URLError("timed out")
+
+    with pytest.raises(RuntimeError, match="timed out 5 times"):
+        dukascopy.download_hours(tmp_path, "EURUSD", [H], transport=timing_out, sleep=lambda s: None)

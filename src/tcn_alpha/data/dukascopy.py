@@ -15,6 +15,7 @@ import datetime as dt
 import lzma
 import struct
 import time
+import urllib.error
 from pathlib import Path
 from typing import Callable
 
@@ -61,7 +62,7 @@ def to_m1(ticks: pl.DataFrame) -> pl.DataFrame:
 
 def download_hours(root: Path, symbol: str, hours: list[dt.datetime], rps: float = 1.0,
                    transport=urllib_transport, sleep: Callable[[float], None] = time.sleep,
-                   max_consecutive_refusals: int = 3) -> dict[str, int]:
+                   max_consecutive_refusals: int = 5) -> dict[str, int]:
     """Polite, resumable fetch. Stops (raises) after repeated 429/503 instead of hammering."""
     out = {"fetched": 0, "skipped": 0, "empty": 0}
     refusals = 0
@@ -71,16 +72,19 @@ def download_hours(root: Path, symbol: str, hours: list[dt.datetime], rps: float
             out["skipped"] += 1
             continue
         while True:
-            status, _, body = transport(f"{BASE}/{rel_path(symbol, hour)}", {"User-Agent": "smc-ml-data/0.1"}, 30.0)
+            try:
+                status, _, body = transport(f"{BASE}/{rel_path(symbol, hour)}", {"User-Agent": "smc-ml-data/0.1"}, 30.0)
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                status, body = -1, b""  # timeouts are how the server throttles too
             sleep(1.0 / rps)
             if status == 200:
                 refusals = 0
                 break
-            if status in (429, 503):
+            if status in (-1, 429, 503):
                 refusals += 1
                 if refusals >= max_consecutive_refusals:
-                    raise RuntimeError(f"Dukascopy refused {refusals} times in a row (HTTP {status}); stopping politely")
-                sleep(30.0 * refusals)
+                    raise RuntimeError(f"Dukascopy refused/timed out {refusals} times in a row (last {status}); stopping politely")
+                sleep(60.0 * 2 ** (refusals - 1))
                 continue
             raise RuntimeError(f"HTTP {status} for {rel_path(symbol, hour)}")
         decode(body, symbol, hour)  # validate before storing
