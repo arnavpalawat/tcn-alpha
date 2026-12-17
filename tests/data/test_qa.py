@@ -126,6 +126,42 @@ def test_qa_never_analyses_sealed_years():
     assert allowed == [2021, 2022, 2023] and sealed == [2024, 2025, 2026]
 
 
+def test_qa_eurusd_spans_dev_and_validation_without_raising():
+    from tcn_alpha.data import qa_report
+
+    allowed, sealed = qa_report.analysable_years([2020, 2021, 2022, 2023, 2024], "EUR_USD")
+    assert allowed == [2020, 2021, 2022, 2023] and sealed == [2024]
+
+
+def test_qa_pretrain_instrument_spans_dev_and_validation_without_raising():
+    from tcn_alpha.data import qa_report
+
+    allowed, sealed = qa_report.analysable_years([2021, 2022, 2023], "GBP_USD")
+    assert allowed == [2021, 2022, 2023] and sealed == []
+
+
+def test_qa_drops_years_before_dev_start():
+    from tcn_alpha.data import qa_report
+
+    allowed, sealed = qa_report.analysable_years([2009, 2010], "EUR_USD")
+    assert allowed == [2010] and sealed == []
+
+
+def test_qa_guards_eurusd_per_segment(monkeypatch):
+    from tcn_alpha.data import qa_report, splits
+
+    real, calls = splits.guard, []
+
+    def spy(data, purpose, **kw):
+        calls.append((purpose, data))
+        return real(data, purpose, **kw)
+
+    monkeypatch.setattr(splits, "guard", spy)
+    qa_report.analysable_years([2020, 2021, 2022, 2023], "EUR_USD")
+    assert [c[0] for c in calls] == ["development", "validation"]
+    assert all(end < splits.SPLIT.sealed_start for _, (_, end) in calls)
+
+
 def test_qa_report_skips_sealed_year_data(tmp_path, monkeypatch):
     from tcn_alpha.data import qa_report
 
