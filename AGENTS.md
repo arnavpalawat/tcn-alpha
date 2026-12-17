@@ -40,7 +40,7 @@ scripts/brain claim "build OHLCV loader" --files src/data/ tests/data/ --agent <
 
 **3. Work on your own branch, in your own worktree**
 ```sh
-git worktree add ../smc-ml-<slug> -b feat/<slug> main
+git worktree add .worktrees/<slug> -b feat/<slug> main   # run from the smc-ml root; .worktrees/ is git-ignored
 ```
 - Never work directly on `main`. Keep commits atomic and feature-scoped (see your global rules).
 - Stay inside your claimed paths. If you need to change something outside them, especially a
