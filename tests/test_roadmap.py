@@ -149,6 +149,22 @@ class RoadmapTest(BrainCase):
         self.assertEqual(self.brain("read", "Active Work").stdout.count("- [w-"), 0)
         self.assertIn("A merged @", self.brain("read", "Recently Done").stdout)
 
+    def test_shared_claim_survives_until_last_wp_merged(self):
+        self.rm.write_text(FIXTURE.replace('deps = ["A"]\npaths = ["src/c"]', 'deps = []\npaths = ["src/c"]'))
+        cid = self.brain("claim", "A and C", "--files", "src/a", "src/c", "--agent", "a1").stdout.strip()
+        for w in ("A", "C"):
+            self.brain("wp", "start", w, "--adopt", cid, "--agent", "a1")
+        self.write(self.repo, "src/a/x.py", 1)
+        self.sh("git", "add", "-A")
+        self.sh("git", "commit", "-qm", "a", env={"BRAIN_SKIP": "1"})  # test setup on main
+        for w in ("A", "C"):
+            self.brain("wp", "done", w, "n", env={"BRAIN_SKIP": "1"})
+        self.state()  # adopted WPs record branch main here
+        self.brain("wp", "merged", "A")
+        self.assertIn(cid, self.brain("read", "Active Work").stdout)  # C still uses it
+        self.brain("wp", "merged", "C")
+        self.assertNotIn(cid, self.brain("read", "Active Work").stdout)
+
     def test_merged_refuses_until_on_main(self):
         self.brain("wp", "start", "A", "--agent", "a1")
         wt = self.repo / ".worktrees" / "a"

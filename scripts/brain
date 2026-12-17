@@ -766,7 +766,9 @@ def cmd_wp_merged(a):
         before = unlocked(rm, st)
         rec.update(status="done", merged_at=stamp())
         save_state(d, st)
-        claim = doc.remove("Active Work", rec["claim"])
+        sharing = [i for i, r in st["wps"].items() if i != a.id and r.get("claim") == rec["claim"]
+                   and r.get("status") in ("active", "review")]
+        claim = None if sharing else doc.remove("Active Work", rec["claim"])
         if claim:
             xid = new_id("x", doc)
             doc.add("Recently Done", SEP.join([f"- [{xid}] {stamp()}", f"@{rec['agent']}", rec["branch"],
@@ -987,7 +989,7 @@ def cmd_hook_postcommit(a):
     """Realtime progress: stamp the branch's claim with the latest commit. Never fails the commit."""
     try:
         branch = current_branch()
-        if branch in (BRANCH, "detached") or any(
+        if branch in (BRANCH, "detached", *PROTECTED_BRANCHES) or any(
                 worktree_git_path(n).exists() for n in ("rebase-merge", "rebase-apply")):
             return
         d = find_brain_dir()
