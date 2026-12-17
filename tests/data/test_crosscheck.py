@@ -25,3 +25,20 @@ def test_offset_and_outliers_are_measured():
     assert s["median_diff_pips"] == pytest.approx(0.2)
     assert s["share_over_threshold"] == pytest.approx(0.01)
     assert per_day["minutes_over_threshold"].to_list() == [1]
+
+
+def test_best_shift_detects_clock_offset():
+    t0 = dt.datetime(2010, 1, 4, 12, tzinfo=UTC)
+    mids = [1.1 + 0.0001 * ((i * 7919) % 13) for i in range(200)]  # aperiodic-ish path
+    ours = m1(t0, mids)
+    assert crosscheck.best_shift(ours, m1(t0, mids), 0.0001)[0] == 0
+    late = m1(t0 + dt.timedelta(minutes=2), mids)  # reference clock 2 minutes late
+    assert crosscheck.best_shift(ours, late, 0.0001)[0] == -2
+
+
+def test_sample_weeks_reproducible_mondays():
+    until = dt.date(2012, 3, 1)
+    a = crosscheck.sample_weeks(range(2010, 2013), until)
+    assert a == crosscheck.sample_weeks(range(2010, 2013), until)
+    assert [d.year for d in a] == [2010, 2011, 2012] and all(d.weekday() == 0 for d in a)
+    assert a[-1] + dt.timedelta(days=5) <= until  # no unfinished week
