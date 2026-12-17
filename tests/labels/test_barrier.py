@@ -74,10 +74,10 @@ def test_sl_first():
 
 
 def test_time_barrier():
-    mids = [FLAT, (1.1000, 1.1005, 1.0996, 1.1002), (1.1002, 1.1008, 1.1000, 1.1004), (1.1004, 1.1006, 1.1001, 1.1005), FLAT]
+    mids = [FLAT, (1.1000, 1.1005, 1.0996, 1.1002), (1.1002, 1.1008, 1.1000, 1.1004), (1.1004, 1.1006, 1.1001, 1.1005), (1.1005, 1.1005, 1.1005, 1.1005)]
     r = one(run(cand(), make_bars(mids), horizon=3))
     assert (r["label"], r["exit_reason"], r["bars_held"], r["censored"]) == (0, "time", 3, False)
-    assert r["ret_R"] == pytest.approx(0.5)  # exit at close of 3rd held bar, 1.1005
+    assert r["ret_R"] == pytest.approx(0.5)  # decided at the 3rd bar's close, filled at the next open 1.1005
     assert r["mfe_R"] == pytest.approx(0.8) and r["mae_R"] == pytest.approx(0.4)
 
 
@@ -90,19 +90,19 @@ def test_bid_ask_sides_long_and_short():
     spread = 0.0002
     # Long: E = ask open 1.1001 -> SL 1.1000 / TP 1.1021, both tested on BID.
     up = (1.1000, 1.10205, 1.1005, 1.1010)  # ask_h=1.10215 would hit TP, bid_h=1.10195 does not
-    r = one(run(cand(), make_bars([FLAT, up], spread), horizon=1))
+    r = one(run(cand(), make_bars([FLAT, up, FLAT], spread), horizon=1))
     assert r["entry_price"] == pytest.approx(1.1001) and r["exit_reason"] == "time"
     r = one(run(cand(), make_bars([FLAT, (1.1000, 1.1022, 1.1005, 1.1010)], spread), horizon=1))
     assert r["exit_reason"] == "tp"
     # Short: E = bid open 1.0999 -> SL 1.1009 / TP 1.0979, both tested on ASK.
     s = dict(direction=-1, sl=1.1010, tp=1.0980)
     dn = (1.1000, 1.1002, 1.09795, 1.0990)  # bid_l=1.09785 would hit TP, ask_l=1.09805 does not
-    r = one(run(cand(**s), make_bars([FLAT, dn], spread), horizon=1))
+    r = one(run(cand(**s), make_bars([FLAT, dn, FLAT], spread), horizon=1))
     assert r["entry_price"] == pytest.approx(1.0999) and r["exit_reason"] == "time"
     r = one(run(cand(**s), make_bars([FLAT, (1.1000, 1.1002, 1.09775, 1.0990)], spread), horizon=1))
     assert r["exit_reason"] == "tp" and r["ret_R"] == pytest.approx(0.0019 / 0.0011)
     # a long whose mid never moves loses the spread by the time barrier
-    r = one(run(cand(), make_bars([FLAT, FLAT], spread), horizon=1))
+    r = one(run(cand(), make_bars([FLAT, FLAT, FLAT], spread), horizon=1))
     assert r["ret_pips"] == pytest.approx(-2.0)
 
 
@@ -212,7 +212,7 @@ def test_costs_reduce_ret_r_and_use_p21_contract():
     assert c.calls == [(1, "market"), (-1, "stop")]
     assert sl["ret_pips"] == pytest.approx(-(11.0 + 1.0) - 0.2) and sl["ret_R"] == pytest.approx(-12.2 / 11)
     # time exit pays market slippage on both legs; short mirrors the signs
-    flat = make_bars([FLAT, FLAT])
+    flat = make_bars([FLAT, FLAT, FLAT])
     assert one(run(cand(), flat, costs=StrictCosts(), horizon=1))["ret_pips"] == pytest.approx(-2.2)
     c = StrictCosts()
     one(run(cand(direction=-1, sl=1.1010, tp=1.0980), flat, costs=c, horizon=1))
@@ -263,3 +263,74 @@ def test_bad_inputs_raise():
         run(cand(), bars, horizon=0)
     with pytest.raises(ValueError):
         run(cand(extra={"label": 1}), bars)  # clashing output column
+
+
+# ---- time exit: decided at the horizon bar's close, filled at the NEXT bar's executable open ----------
+FRI = dt.datetime(2020, 1, 10, 21, 50, tzinfo=UTC)
+
+
+def _weekend_bars(spread):
+    """bar0 decision, bar1 entry, bar2 horizon bar (Fri close), then a weekend gap, bar3 opens higher."""
+    bars = make_bars([FLAT, FLAT, FLAT, (1.1008, 1.1010, 1.1006, 1.1008), FLAT], spread, start=FRI)
+    gap = dt.timedelta(days=2)
+    return bars.with_columns(
+        pl.when(pl.col("ts_open") >= FRI + 3 * M5).then(pl.col("ts_open") + gap).otherwise(pl.col("ts_open")).alias("ts_open"),
+        pl.when(pl.col("ts_close") >= FRI + 4 * M5).then(pl.col("ts_close") + gap).otherwise(pl.col("ts_close")).alias("ts_close"),
+    )
+
+
+def test_time_exit_fills_at_next_open_across_a_gap():
+    spread = 0.0002
+    bars = _weekend_bars(spread)
+    known = FRI + M5
+    for direction, sl, tp, px_open in ((1, 1.0990, 1.1020, 1.1008 - 0.0001), (-1, 1.1010, 1.0980, 1.1008 + 0.0001)):
+        c = StrictCosts()
+        r = one(run(cand(direction=direction, sl=sl, tp=tp, extra={"known_at": known}), bars, horizon=2, costs=c))
+        assert (r["exit_reason"], r["censored"], r["bars_held"]) == ("time", False, 2)
+        # long sells on the bid open, short buys on the ask open, plus market slippage (adverse)
+        assert r["exit_price"] == pytest.approx(px_open - direction * 0.0001)
+        assert r["t1"] == bars["ts_close"][3] and c.calls[-1] == (-direction, "market")
+        assert r["mfe_R"] >= 0 and r["mae_R"] >= 0
+
+
+def test_time_exit_without_a_next_bar_is_censored_never_filled_at_close():
+    r = one(run(cand(), make_bars([FLAT, FLAT, FLAT]), horizon=2))  # horizon bar is the last bar
+    assert (r["censored"], r["exit_reason"], r["ret_R"]) == (True, "censored_data_end", None)
+    assert r["exit_price"] is None and r["t1"] == T0 + 3 * M5
+
+
+def test_time_exit_mfe_mae_cover_held_bars_through_the_fill():
+    mids = [FLAT, (1.1000, 1.1006, 1.0996, 1.1000), (1.1000, 1.1002, 1.0998, 1.1000), (1.1003, 1.1030, 1.0950, 1.1003)]
+    r = one(run(cand(), make_bars(mids), horizon=2))
+    assert r["exit_reason"] == "time" and r["exit_price"] == pytest.approx(1.1003)
+    assert r["mfe_R"] == pytest.approx(0.6) and r["mae_R"] == pytest.approx(0.4)  # fill bar's range excluded
+
+
+def test_matches_p22_engine_time_exit_across_weekend_gap():
+    from tcn_alpha.backtest.broker import Order
+    from tcn_alpha.backtest.engine import run_backtest
+
+    class Hold:
+        def __init__(self, order, bars_to_hold):
+            self.order, self.n, self.k = order, bars_to_hold, 0
+
+        def on_bar(self, b, broker):
+            if self.k == 0:
+                broker.submit(self.order)
+            elif self.k == self.n and broker.positions():
+                broker.close_position(broker.positions()[0].id)
+            self.k += 1
+
+    spread, horizon = 0.0002, 2
+    bars = _weekend_bars(spread)
+    for direction, sl, tp in ((1, 1.0990, 1.1020), (-1, 1.1010, 1.0980)):
+        c1, c2 = StrictCosts(), StrictCosts()
+        lab = one(run(cand(direction=direction, sl=sl, tp=tp, extra={"known_at": FRI + M5}), bars,
+                      horizon=horizon, costs=c1))
+        res = run_backtest(bars, Hold(Order(side=direction, units=100_000, sl=sl, tp=tp), horizon),
+                           cost_model=c2, close_at_end=False, purpose="development")
+        tr = res.trades.row(0, named=True)
+        assert tr["exit_reason"] == "close" and tr["exit_bar_close"] == lab["t1"]
+        assert lab["exit_price"] == pytest.approx(tr["exit_price"], abs=1e-9)
+        assert lab["entry_price"] == pytest.approx(tr["entry_price"], abs=1e-9)
+        assert lab["ret_R"] == pytest.approx(tr["r_multiple"], abs=1e-9)
