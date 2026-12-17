@@ -12,11 +12,12 @@ Causality contract (spec §0.2, §1)
 from __future__ import annotations
 
 import datetime as dt
+import enum
 import json
+import numbers
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Any
 
 import polars as pl
@@ -25,8 +26,64 @@ Bar = Mapping[str, Any]  # one row of the bars layer (tcn_alpha.data.bars schema
 DIRECTIONS = (-1, 0, 1)  # spec: +1/-1. 0 = non-directional event (levels, sessions)
 
 
+class FrozenDict(dict):
+    """Read-only dict (JSON/equality/isinstance(dict) behave as a dict; every mutator raises TypeError).
+    Its contents are deep-frozen, so it is shared (not copied) by copy/deepcopy."""
+
+    def _ro(self, *a, **k):
+        raise TypeError("FrozenDict is read-only")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _ro
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __copy__(self):
+        return self
+
+    def __reduce__(self):
+        return (FrozenDict, (dict(self),))
+
+    def __hash__(self):  # type: ignore[override]
+        return hash(frozenset((k, v) for k, v in self.items()))
+
+
+class FrozenList(tuple):
+    """Tuple that also compares equal to the equivalent list, so freezing a list is transparent to callers."""
+
+    def __eq__(self, other):
+        return tuple.__eq__(self, tuple(other) if isinstance(other, list) else other)
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        return r if r is NotImplemented else not r
+
+    __hash__ = tuple.__hash__
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return (FrozenList, (tuple(self),))
+
+
+_ATOMS = (type(None), bool, str, bytes, numbers.Number, dt.date, dt.time, dt.timedelta, enum.Enum, frozenset)
+
+
+def freeze(x: Any, path: str = "value") -> Any:
+    """Recursively immutable copy: list/tuple -> FrozenList, Mapping -> FrozenDict, scalars unchanged.
+    Anything else mutable or unknown (set, ndarray, DataFrame, arbitrary objects) is rejected."""
+    if isinstance(x, (FrozenDict, FrozenList)) or isinstance(x, _ATOMS):
+        return x
+    if isinstance(x, Mapping):
+        return FrozenDict({k: freeze(v, f"{path}[{k!r}]") for k, v in x.items()})
+    if isinstance(x, (list, tuple)):
+        return FrozenList(freeze(v, f"{path}[{i}]") for i, v in enumerate(x))
+    raise TypeError(f"{path}: {type(x).__name__} is mutable/unsupported in an immutable record; use scalars, lists, dicts")
+
+
 def _frozen(m: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    return MappingProxyType(dict(m or {}))
+    return freeze(dict(m or {}))
 
 
 def _aware(t: dt.datetime, name: str) -> None:
@@ -108,6 +165,7 @@ class Detector(ABC):
     def __init__(self, tf: str) -> None:
         self.tf = tf
         self._last_ts: dt.datetime | None = None
+        self._feature_keys: frozenset[str] | None = None
 
     @abstractmethod
     def _step(self, bar: Bar) -> Step: ...
@@ -124,7 +182,14 @@ class Detector(ABC):
         for u in step.state_updates:
             if u.known_at != ts:
                 raise ValueError(f"{self.name}: state update for {u.event_id} stamped {u.known_at} != current bar close {ts}")
-        return step
+        keys = frozenset(step.features)
+        if self._feature_keys is None:
+            self._feature_keys = keys
+        elif keys != self._feature_keys:
+            raise ValueError(f"{self.name}: feature keys changed at {ts}: new={sorted(keys - self._feature_keys)} "
+                             f"missing={sorted(self._feature_keys - keys)} (keys must be identical on every call)")
+        # copy: a detector that reuses/keeps its feature dict must not alias what earlier calls returned
+        return Step(step.events, step.state_updates, dict(step.features))
 
     def update_many(self, bars: pl.DataFrame | Iterable[Bar]) -> list[Step]:
         """Feed a chunk of bars in order. Identical to calling `update` per bar."""
@@ -140,7 +205,7 @@ EVENT_COLUMNS = ("event_id", "type", "direction", "tf", "known_at", "anchor_at",
 
 
 def _json(m: Mapping[str, Any]) -> str:
-    return json.dumps(dict(m), sort_keys=True, default=str)
+    return json.dumps(dict(m), sort_keys=True, default=str)  # FrozenDict/FrozenList serialize as dict/list
 
 
 def events_frame(events: Iterable[Event], ts_dtype: pl.DataType | None = None) -> pl.DataFrame:
@@ -198,9 +263,11 @@ def join_known_at(left: pl.DataFrame, events: pl.DataFrame, *, time_col: str = "
     """
     if time_col == "anchor_at":
         raise ValueError("anchor_at is never a feature time; join on known_at")
-    right = events.drop("anchor_at", strict=False).sort("known_at")
-    if how == "asof":
-        return left.sort(time_col).join_asof(right, left_on=time_col, right_on="known_at", strategy="backward", coalesce=False)
+    right = events.drop("anchor_at", strict=False).sort(["known_at", "event_id"] if "event_id" in events.columns else "known_at")
+    if how == "asof":  # ties on known_at resolve to the greatest event_id; the caller's row order is preserved
+        ordered = left.with_row_index("__ord").sort(time_col, "__ord")
+        j = ordered.join_asof(right, left_on=time_col, right_on="known_at", strategy="backward", coalesce=False)
+        return j.sort("__ord").drop("__ord")
     if how == "exact":
         return left.join(right, left_on=time_col, right_on="known_at", how="left", maintain_order="left", coalesce=False)
     raise ValueError(how)

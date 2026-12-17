@@ -202,3 +202,36 @@ def test_join_uses_known_at_only():
     assert join_known_at(bars.select("ts_close"), pivot, how="exact")["event_id"].to_list() == [None, None, "p", None]
     with pytest.raises(ValueError):
         join_known_at(bars.rename({"ts_close": "anchor_at"}), pivot, time_col="anchor_at")
+
+
+def test_join_ties_are_deterministic_and_caller_row_order_is_kept():
+    bars = make_bars([(1, 2, 0, 1)] * 6)
+    ts = bars["ts_close"]
+    evs = [Event(event_id=f"t{k}", type="x", direction=1, tf="M5", known_at=ts[2], anchor_at=ts[2], price=float(k)) for k in range(5)]
+    from tcn_alpha.smc.core import events_frame
+    import random
+    picks = set()
+    for s in range(10):
+        random.Random(s).shuffle(evs)
+        picks.add(join_known_at(bars.select("ts_close"), events_frame(evs), how="asof")["event_id"][5])
+        ex = join_known_at(bars.select("ts_close"), events_frame(evs), how="exact")
+        assert ex["event_id"].drop_nulls().to_list() == ["t0", "t1", "t2", "t3", "t4"]
+    assert picks == {"t4"}  # greatest event_id wins the tie, whatever the input order
+    shuffled = bars.select("ts_close").sample(fraction=1.0, shuffle=True, seed=3)
+    out = join_known_at(shuffled, events_frame(evs), how="asof")
+    assert out["ts_close"].to_list() == shuffled["ts_close"].to_list()
+    assert [e is not None for e in out["event_id"]] == [t >= ts[2] for t in shuffled["ts_close"]]
+
+
+def test_freeze_is_deep_and_rejects_unknown_types():
+    from tcn_alpha.smc.core import FrozenDict, FrozenList, freeze
+    f = freeze({"a": [1, {"b": [2]}], "t": (3,), "n": None})
+    assert isinstance(f["a"], FrozenList) and isinstance(f["a"][1], FrozenDict) and isinstance(f["a"][1]["b"], FrozenList)
+    assert f == {"a": [1, {"b": [2]}], "t": [3], "n": None} and [3] == f["t"] and f["t"] != [4]
+    for bad in ({1}, bytearray(b"x"), object()):
+        with pytest.raises(TypeError, match="mutable/unsupported"):
+            freeze({"k": [bad]})
+    with pytest.raises(AttributeError):
+        StateUpdate("e", T1_, {"c": [1]}).changes["c"].append(2)
+    with pytest.raises(TypeError):
+        StateUpdate("e", T1_, {"c": [1]}).changes["c"][0] = 2

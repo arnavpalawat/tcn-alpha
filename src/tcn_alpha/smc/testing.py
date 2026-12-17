@@ -10,16 +10,22 @@ Pass `bars=` (a frame that makes the detector fire) if the default random walk p
 
 from __future__ import annotations
 
+import collections
+import copy
 import dataclasses
-import inspect
 import datetime as dt
+import inspect
+import json
 import math
+import numbers
 import random
-from collections.abc import Iterable, Sequence
+import types
+from collections.abc import Iterable, Mapping, Sequence
 
+import numpy as np
 import polars as pl
 
-from tcn_alpha.smc.core import DetectorFactory, Event, StateUpdate, join_known_at, run_detector
+from tcn_alpha.smc.core import DetectorFactory, Event, FrozenDict, StateUpdate, join_known_at, run_detector
 
 UTC = dt.timezone.utc
 T0 = dt.datetime(2024, 1, 2, 0, 5, tzinfo=UTC)  # a Tuesday
@@ -88,25 +94,204 @@ def _run(factory, bars: pl.DataFrame):
 
 
 # ----------------------------------------------------------------------------- T1
+# T1 = three independent checks (cost for a 400-bar fixture: ~(2 + n_trials + <=100 edge cuts) detector runs on
+# average n/2 bars, plus <=400 deepcopies of the detector state; measured per detector in tests/smc/test_testing.py):
+#   1. determinism: a second fresh full run is identical (catches class/module-level shared state).
+#   2. truncation: runs on bars[:t] reproduce the full run through t-1, for random cuts PLUS structural edges
+#      (each distinct event known_at and the bar before it, FX-day rollover / session opens / UTC midnight, bars
+#      after a time gap). Edge cuts are capped (`max_edge_cuts`, evenly spaced per kind; scaled by 800/n beyond 800 bars) to bound runtime.
+#   3. fork (dense): at (up to `max_fork_points`, default every bar of a <=400-bar series) bar i, deep-copy the detector
+#      state from just before bar i, replace every data container reachable from it (DataFrame / Series / ndarray /
+#      float list of series length) by a copy whose rows AFTER i are wildly perturbed, re-feed the real bar i and
+#      assert the copy's output at i is identical to the original's; then feed perturbed bars i+1, i+2 to the copy and
+#      assert nothing already returned by the original changed (aliasing). A detector that reads future rows through a
+#      held / closed-over frame cannot match, at any bar, with any rate. Blind spots: future data baked into a
+#      non-numeric/derived structure at construction (only the truncation check sees that), and globals read by
+#      functions (only the determinism check sees mutation of them).
 
-def check_t1(factory: DetectorFactory, bars: pl.DataFrame, n_trials: int = 20, seed: int = 0) -> None:
-    """T1 truncation equivalence. For random cut points t, the run on bars[:t] must reproduce EXACTLY
-    what the full run had emitted (events, state updates, features) through bar t-1. A detector that
-    peeks at a later bar, or normalises with whole-series statistics, differs on at least one cut."""
+_EDGE_ZONES = (("America/New_York", 8 * 60), ("America/New_York", 17 * 60), ("Europe/London", 8 * 60), ("Europe/London", 16 * 60),
+               ("Asia/Tokyo", 9 * 60), ("UTC", 0))
+
+
+def _edge_cuts(bars: pl.DataFrame, full, max_edge_cuts: int | None) -> set[int]:
+    """Cut sizes t (bars kept) at structural edges: both sides of each distinct event known_at, FX-day closes (17:00 NY) and
+    session opens, and the bar after every time gap."""
+    n, ts = bars.height, bars["ts_close"]
+    kinds: dict[str, list[int]] = {}
+    pos = {t: i for i, t in enumerate(ts.to_list())}
+    kinds["events"] = sorted({pos[e.known_at] for s in full for e in (*s.events, *s.state_updates) if e.known_at in pos})
+    for tz, minute in _EDGE_ZONES:
+        loc = ts.dt.convert_time_zone(tz)
+        mod = loc.dt.hour().cast(pl.Int32) * 60 + loc.dt.minute().cast(pl.Int32)
+        new_day = loc.dt.date() != loc.dt.date().shift(1)
+        hit = ((mod >= minute) & ((mod.shift(1) < minute) | new_day)) | (mod == minute)
+        kinds[f"{tz}@{minute}"] = [i for i, h in enumerate(hit.to_list()) if h]
+    gaps = ts.diff().dt.total_microseconds()
+    med = gaps.drop_nulls().median() if n > 2 else None
+    kinds["gaps"] = [i for i, g in enumerate(gaps.to_list()) if g is not None and med and g > 1.5 * med]
+    cuts: set[int] = set()
+    if max_edge_cuts is not None:  # each cut costs a run of up to n bars: shrink the cap on long series (bounded work)
+        max_edge_cuts = max(int(max_edge_cuts * min(1.0, 800 / n)), 24)
+    budget = None if max_edge_cuts is None else max(max_edge_cuts - 6 * (len(kinds) - 1), 8)
+    for k, idx in kinds.items():
+        keep = sorted({c for i in idx for c in (i, i + 1) if 1 <= c <= n})  # bar i excluded / included
+        cap = budget if k == "events" else (None if max_edge_cuts is None else 6)
+        if cap is not None and len(keep) > cap:
+            keep = [keep[round(j * (len(keep) - 1) / max(cap - 1, 1))] for j in range(cap)]
+        cuts.update(keep)
+    return cuts
+
+
+def _snap(step) -> str:
+    """Deep, order-stable text snapshot of one Step: detects later in-place mutation of anything it returned."""
+    return json.dumps([_norm_seq(step.events), _norm_seq(step.state_updates), _norm(step.features)], default=str)
+
+
+def _diff(a, b) -> str | None:
+    for what in ("events", "state_updates", "features"):
+        if _norm_seq(getattr(a, what)) != _norm_seq(getattr(b, what)):
+            return f"{what}: {getattr(a, what)!r} vs {getattr(b, what)!r}"
+    return None
+
+
+def _perturb_frame(f: pl.DataFrame, i: int, ts_i, n: int) -> pl.DataFrame:
+    """Copy of `f` with every numeric/bool column wildly changed on rows AFTER bar i (by ts_close, else by position)."""
+    if "ts_close" in f.columns:
+        after = pl.col("ts_close") > ts_i
+    elif f.height == n:
+        after = pl.int_range(pl.len()) > i
+    else:
+        return f
+    ex = []
+    for c, d in f.schema.items():
+        new = pl.col(c) * 1.5 + 0.37 if d.is_float() else pl.col(c) + 1013 if d.is_integer() else ~pl.col(c) if d == pl.Boolean else None
+        if new is not None and c != "ts_close":
+            ex.append(pl.when(after).then(new).otherwise(pl.col(c)).alias(c))
+    return f.with_columns(ex)
+
+
+def _perturbed_twin(o, i: int, ts_i, n: int):
+    """Perturbed replacement for a data container holding series data, or None if `o` is not one."""
+    if isinstance(o, pl.DataFrame):
+        return _perturb_frame(o, i, ts_i, n)
+    if isinstance(o, pl.Series) and len(o) == n:
+        return _perturb_frame(o.to_frame("v"), i, ts_i, n)["v"].alias(o.name)
+    if isinstance(o, np.ndarray) and o.shape[:1] == (n,) and o.dtype.kind == "f":
+        out = o.copy()
+        out[i + 1:] = out[i + 1:] * 1.5 + 0.37
+        return out
+    if isinstance(o, list) and len(o) == n and n > 0 and all(type(x) is float for x in o):
+        return o[: i + 1] + [x * 1.5 + 0.37 for x in o[i + 1:]]
+    return None
+
+
+def _data_containers(root) -> list:
+    """Every DataFrame/Series/ndarray/float-list reachable from `root` through attributes, containers and closures."""
+    seen: set[int] = set()
+    stack, found = [root], []
+    leaf = (str, bytes, numbers.Number, type(None), type, dt.date, dt.timedelta, Event, StateUpdate)
+    while stack:
+        o = stack.pop()
+        if id(o) in seen or isinstance(o, leaf):
+            continue
+        seen.add(id(o))
+        if isinstance(o, (pl.DataFrame, pl.Series, np.ndarray)):
+            found.append(o)
+            continue
+        if isinstance(o, list):
+            found.append(o)
+        if isinstance(o, Mapping):
+            stack.extend(o.values())
+        elif isinstance(o, (list, tuple, set, frozenset, collections.deque)):
+            stack.extend(o)
+        elif isinstance(o, types.MethodType):
+            stack.extend((o.__self__, o.__func__))
+        elif isinstance(o, types.FunctionType):
+            stack.extend(c.cell_contents for c in (o.__closure__ or ()) if _cell_filled(c))
+            stack.extend((o.__defaults__ or ()))
+        else:
+            stack.extend(getattr(o, "__dict__", {}).values())
+            stack.extend(getattr(o, n, None) for k in type(o).__mro__ for n in getattr(k, "__slots__", ()) if isinstance(n, str))
+    return found
+
+
+def _cell_filled(c) -> bool:
+    try:
+        c.cell_contents
+        return True
+    except ValueError:
+        return False
+
+
+def _fork(det, bars: pl.DataFrame, i: int):
+    """Deep copy of `det` in which all held series data is replaced by its after-bar-i-perturbed twin."""
+    ts_i, n = bars["ts_close"][i], bars.height
+    memo: dict[int, object] = {}
+    for o in _data_containers(det):
+        twin = _perturbed_twin(o, i, ts_i, n)
+        if twin is not None:
+            memo[id(o)] = twin
+    try:
+        return copy.deepcopy(det, memo)
+    except Exception as e:  # noqa: BLE001
+        raise AssertionError(f"T1: detector state is not deep-copyable ({type(e).__name__}: {e}); fork check needs it") from e
+
+
+def check_fork(factory: DetectorFactory, bars: pl.DataFrame, full, points: Iterable[int], *, future_bars: int = 2) -> None:
+    """Dense look-ahead check (see the T1 header): `full` = steps of an independent plain run of the same bars."""
+    n, rows, pts = bars.height, list(bars.iter_rows(named=True)), set(points)
+    det, steps, snaps = _make(factory, bars), [], []
+    for i, row in enumerate(rows):
+        fork = _fork(det, bars, i) if i in pts else None
+        step = det.update(row)
+        steps.append(step)
+        snaps.append(_snap(step))
+        if (d := _diff(step, full[i])) is not None:
+            raise AssertionError(f"T1 violated: fork-run output at bar {i} (ts_close {row['ts_close']}) differs from the plain run: {d}"
+                                 " (shared or non-deterministic state)")
+        if fork is None:
+            continue
+        if (d := _diff(step, fork.update(row))) is not None:
+            raise AssertionError(f"T1 violated: output at bar {i} (ts_close {row['ts_close']}) changes when ONLY data after bar {i} "
+                                 f"is perturbed (look-ahead) [{d}]")
+        fut = _perturb_frame(bars, i, row["ts_close"], n).slice(i + 1, future_bars).iter_rows(named=True)
+        try:
+            for r in fut:
+                fork.update(r)
+        except Exception:  # noqa: BLE001  (a wild bar may legitimately be refused; only aliasing matters below)
+            pass
+        if _snap(step) != snaps[i]:
+            raise AssertionError(f"T1 violated: feeding a forked copy mutated output already returned at bar {i} (shared mutable state)")
+    for i, (s, snap) in enumerate(zip(steps, snaps)):
+        if _snap(s) != snap:
+            raise AssertionError(f"T1 violated: output returned at bar {i} (ts_close {rows[i]['ts_close']}) was mutated by later bars")
+
+
+def check_t1(factory: DetectorFactory, bars: pl.DataFrame, n_trials: int = 20, seed: int = 0, *, max_edge_cuts: int | None = 100,
+             max_fork_points: int | None = 400, fork: bool = True) -> None:
+    """T1 truncation equivalence + dense fork look-ahead check + determinism (see the header above). Raises
+    AssertionError('T1 violated ...') naming the first bar whose output differs."""
     full = _run(factory, bars)
     n = bars.height
+    for i, (a, b) in enumerate(zip(full, _run(factory, bars))):
+        if (d := _diff(a, b)) is not None:
+            raise AssertionError(f"T1 violated: two fresh full runs differ at bar {i} (ts_close {bars['ts_close'][i]}): {d} (shared state?)")
     rng = random.Random(seed)
-    cuts = sorted({*(rng.randint(1, n) for _ in range(n_trials)), 1, n})
+    edges = _edge_cuts(bars, full, max_edge_cuts)
+    cuts = sorted({*(rng.randint(1, n) for _ in range(n_trials)), *edges, 1} - {n})
     for t in cuts:
         part = _run(factory, bars.head(t))
         for i in range(t):
-            a, b = full[i], part[i]
-            for what, x, y in (("events", a.events, b.events), ("state_updates", a.state_updates, b.state_updates),
-                               ("features", a.features, b.features)):
-                if _norm_seq(x) != _norm_seq(y):
-                    raise AssertionError(
-                        f"T1 violated: output at bar {i} (ts_close {bars['ts_close'][i]}) differs between the full run "
-                        f"and the run truncated at {t} bars [{what}]: full={x!r} truncated={y!r}")
+            if (d := _diff(full[i], part[i])) is not None:
+                raise AssertionError(
+                    f"T1 violated: output at bar {i} (ts_close {bars['ts_close'][i]}) differs between the full run "
+                    f"and the run truncated at {t} bars [{d}]")
+    if fork:
+        pts = set(range(n))
+        if max_fork_points is not None and n > max_fork_points:
+            near = sorted({max(c - 1, 0) for c in edges} | {min(c, n - 1) for c in edges})
+            pts = set(near[: max_fork_points // 2]) | set(rng.sample(range(n), max_fork_points - min(len(near), max_fork_points // 2)))
+        check_fork(factory, bars, full, pts)
 
 
 def _norm_seq(x):
@@ -159,12 +344,15 @@ def check_t5(factory: DetectorFactory, bars: pl.DataFrame, require_events: bool 
             assert e.event_id not in emitted, f"T5: event_id {e.event_id} emitted twice"
             assert e.known_at == now
             emitted[e.event_id] = e
-            snapshots[e.event_id] = _norm(e)
+            snapshots[e.event_id] = _deep_snap(e)
+            _assert_deep_frozen(e.attrs, f"{e.event_id}.attrs")
+            _assert_deep_frozen(e.state, f"{e.event_id}.state")
         for u in step.state_updates:
             assert u.event_id in emitted, f"T5: state update for unknown event {u.event_id}"
             assert u.known_at == now and u.known_at >= emitted[u.event_id].known_at, "T5: state update not stamped at current bar"
+            _assert_deep_frozen(u.changes, f"update {u.event_id}.changes")
         for eid, e in emitted.items():
-            assert _norm(e) == snapshots[eid], f"T5: event {eid} changed after emission"
+            assert _deep_snap(e) == snapshots[eid], f"T5: event {eid} changed after emission"
     if require_events and not emitted:
         raise AssertionError("T5: detector emitted no events on these bars; pass bars= that trigger it")
     for e in emitted.values():
@@ -176,6 +364,23 @@ def check_t5(factory: DetectorFactory, bars: pl.DataFrame, require_events: bool 
                 continue
             raise AssertionError(f"T5: event {e.event_id} is mutable")
         break
+
+
+def _deep_snap(e: Event) -> str:
+    """Deep JSON snapshot of an event (nested attrs/state included), so in-place nested mutation is visible."""
+    return json.dumps({f.name: getattr(e, f.name) for f in dataclasses.fields(e)}, sort_keys=True, default=str)
+
+
+def _assert_deep_frozen(x, path: str) -> None:
+    """No plain (mutable) list/dict/set anywhere inside an emitted record."""
+    if isinstance(x, FrozenDict):
+        for k, v in x.items():
+            _assert_deep_frozen(v, f"{path}[{k!r}]")
+    elif isinstance(x, tuple):
+        for i, v in enumerate(x):
+            _assert_deep_frozen(v, f"{path}[{i}]")
+    elif isinstance(x, (dict, list, set, bytearray, np.ndarray)):
+        raise AssertionError(f"T5: {path} holds a mutable {type(x).__name__}")
 
 
 def _setitem(m) -> None:
@@ -191,9 +396,9 @@ def fold_state(event: Event, updates: Iterable[StateUpdate], as_of: dt.datetime)
 
 
 def assert_detector_contract(factory: DetectorFactory, bars: pl.DataFrame | None = None, *, n_trials: int = 20,
-                             require_events: bool = True) -> None:
+                             require_events: bool = True, **t1_kw) -> None:
     """The one-liner: T1 + T4 + T5 on `bars` (default: 400 deterministic random-walk bars)."""
     bars = random_bars() if bars is None else bars
-    check_t1(factory, bars, n_trials)
+    check_t1(factory, bars, n_trials, **t1_kw)
     check_t4(factory, bars, require_events)
     check_t5(factory, bars, require_events)
