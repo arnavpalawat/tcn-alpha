@@ -13,9 +13,12 @@ Label definition (one row per candidate; candidate columns pass through untouche
 - Entry bar: a market entry fills at the bar's open, so that bar's full range comes after the fill and
   both barriers are checked on it, with the normal S5 tie rules.
 - Executable side for exits: a long's SL/TP are tested on BID high/low, a short's on ASK low/high.
-- Vertical barrier: the bar `horizon` bars after entry counting the entry bar as bar 1, or, if
-  `max_wallclock` is given and sooner, the first bar with ts_close >= ts_open(entry) + max_wallclock
-  (so it may overshoot by up to one bar). Exit at that bar's executable close.
+- Vertical barrier: the bar `horizon` bars after entry (entry bar = bar 1), or, if `max_wallclock` is
+  given and sooner, the first bar with ts_close >= ts_open(entry) + max_wallclock (may overshoot by up
+  to one bar). The exit is decided at that bar's close and FILLS at the next available bar's executable
+  open (long on bid, short on ask, slippage "market"), as the P2.2 engine fills a market close, so
+  weekend gaps agree. t1 = the fill bar's ts_close. With no next visible bar (data end / sealed) the row
+  is censored; a close is never used as a fill.
 - Ties: if SL and TP are both touched inside one entry-TF bar, scan the S5 candles of that bar in
   time order. First candle touching decides (`tie_rule` "s5"); both inside one S5 candle ->
   stop first ("s5_same_candle_stop_first"); no S5 for that bar -> stop first ("no_s5_stop_first").
@@ -26,8 +29,8 @@ Label definition (one row per candidate; candidate columns pass through untouche
 - ret_R / ret_pips are net of entry+exit slippage, the spread (bid vs ask sides) and 2 commissions;
   R = pnl / |entry_fill - sl|.
 - mfe_R / mae_R: best / worst excursion (R, mae >= 0) on the executable side while held. On a barrier
-  exit bar only the exit price counts (intra-bar order unknown); a time-exit bar counts fully.
-- Censoring: if no barrier is hit and the vertical barrier lies beyond the visible data, the row is
+  exit bar only the exit price counts (intra-bar order unknown); a time-exit fill bar contributes only its open (the exit price).
+- Censoring: if no barrier is hit and the time exit cannot fill inside the visible data, the row is
   flagged `censored=True` with exit at the last visible bar (`exit_reason` "censored_data_end" or
   "censored_sealed"), label 0, ret_R/ret_pips null. Visible data ends before `split.sealed_start`
   unless a matching unseal token is passed (bars with ts_close >= sealed_start are invisible, so
@@ -40,7 +43,7 @@ Label definition (one row per candidate; candidate columns pass through untouche
 Cost interface (duck-typed; matches P2.1 `CostModel`): `slippage(ts, side, kind) -> float` with side +1
 (buy) / -1 (sell) and kind in market|stop|limit returns a NON-NEGATIVE price magnitude, applied as
 `fill = quote + side*slip`. Mapping (as the backtester): entry at open "market"; SL exit "stop"; TP exit
-"limit"; time exit at close "market". `commission(units)` is account currency per fill, charged on entry
+"limit"; time exit at the next bar's open "market". `commission(units)` is account currency per fill, charged on entry
 and exit (price-equivalent commission/units).
 """
 
@@ -200,7 +203,7 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
     if max_wc is not None:
         t_lim = B.open_us[i0] + int(max_wc / dt.timedelta(microseconds=1))
         iv = min(iv, int(np.searchsorted(B.close_us, t_lim, side="left")))
-    censored = iv > n - 1
+    censored = iv + 1 > n - 1  # a time exit also needs the NEXT bar's open to fill on
     last = min(iv, n - 1)
     ox, hx, lx = (B.px[f"{x_side}_{k}"][i0 : last + 1] for k in "ohl")
     sl_hit, tp_hit, sl_gap, tp_gap = _hits(long, ox, hx, lx, sl, tp)
@@ -226,10 +229,13 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
         exit_bar, px_exit = last, None
         exit_reason = "censored_sealed" if B.n_hidden else "censored_data_end"
     else:
-        exit_bar, exit_reason = last, "time"
-        px_exit = float(B.px[f"{x_side}_c"][last])
+        # time barrier: decided at the close of bar iv, filled at the next bar's executable open
+        # (long: bid, short: ask), exactly as the P2.2 engine fills a market close. Never at a close.
+        exit_bar, exit_reason = iv + 1, "time"
+        px_exit = float(B.px[f"{x_side}_o"][exit_bar])
     # excursions: a barrier-exit bar contributes only its exit price (intra-bar order unknown)
-    full = slice(i0, exit_bar + 1) if (exit_reason == "time" or censored) else slice(i0, exit_bar)
+    # (a time exit's fill bar likewise contributes only its open, i.e. the exit price)
+    full = slice(i0, exit_bar + 1) if censored else slice(i0, exit_bar)
     hi, lo = B.px[f"{x_side}_h"][full], B.px[f"{x_side}_l"][full]
     best = worst = 0.0
     if hi.size:
@@ -239,7 +245,7 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
         best, worst = max(best, ex), max(worst, -ex)
     t0 = _dt(B.close_us[i0])
     t1 = _dt(B.close_us[exit_bar])
-    bars_held = exit_bar - i0 + 1
+    bars_held = exit_bar - i0 + (0 if exit_reason == "time" else 1)  # bars whose range was exposed
     mfe, mae = max(float(best), 0.0) / risk, max(float(worst), 0.0) / risk
     if censored:
         return (0, None, None, t0, t1, entry_open, E, None, exit_reason, "none", bars_held, mfe, mae, True)
