@@ -16,6 +16,7 @@ is emitted at S4.known_at (the decision bar close). Nothing after that bar is re
       candle): the OB whose break is the S2 event (d-9892) and/or the latest bull FVG whose middle candle lies in
       (S1, S2] and is not yet filled. Both and overlapping -> "ob+fvg" with the intersection as zone (the unicorn
       proxy; breakers were dropped, d-309d). Both but disjoint -> `zone_pref`.
+      `s3_event_id` is the OB id, the FVG id, or "<ob id>|<fvg id>" for "ob+fvg".
   S4  within W2 bars of S3 (strictly after it): the bar's executable-side wick enters the zone (long: ask_l <=
       top, d-e3d1), its mid close has not gone through the far edge (d-0702), the close is inside an allowed
       killzone (d-c493), not in a news blackout, not in rollover. A touch outside those windows does not consume
@@ -314,7 +315,7 @@ class _Gen:
         if ob is not None and fv is not None:
             hi, lo = min(ob["top"], fv.top), max(ob["bottom"], fv.bottom)
             if lo < hi:
-                st.zone = (hi, lo, "ob+fvg", f"{ob['event_id']}+{fv.eid}")
+                st.zone = (hi, lo, "ob+fvg", f"{ob['event_id']}|{fv.eid}")
                 return True
             ob, fv = (ob, None) if p.zone_pref == "ob" else (None, fv)
         if ob is not None:

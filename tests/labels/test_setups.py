@@ -236,3 +236,74 @@ def test_penetration_and_close_back_filters():
     res = run(closes_beyond, s1_close_back=True)
     assert res.candidates.height == 0 and res.funnel["s1_rejected:no_close_back"] == 1
     assert run(long_path(), s1_close_back=True).candidates.height == 1
+
+
+# ----------------------------------------------------------------------------- slices on hand cases
+def unicorn_path():
+    p = seg([35.5, 34.5] * 11, 35) + seg([33, 31, 29, 27, 25, 23], 34.5) + seg([24, 25, 26, 25, 24], 23)
+    p += seg([22, 20, 18, 16, 14, 12], 24) + seg([13, 14, 15, 14, 13], 12) + seg([10, 8, 5], 13)
+    # sweep candle is the OB (last down close, [-4, 6]); the impulse FVG [2.5, 8.8] overlaps it on [2.5, 6]
+    p += [(5, 6, -4, 0.5), (0.5, 2.5, 0.2, 2.0), (2.0, 9.3, 1.9, 9.0), (9.0, 15.0, 8.8, 14.5), (14.5, 21.5, 9.0, 21.0)]
+    return p + seg([18, 15, 12, 9, 6, 3, 1], 21)
+
+
+def amd_path():
+    p = seg([35.5, 34.5] * 40, 35)  # 22:30 UTC -> 05:10 UTC; the Asia range (01:00-05:00 UTC) has low 34.0
+    p += seg([36.5, 37.5, 36.5, 35.5, 35.5, 34.5, 35.0, 35.5], 34.5) + seg([35.5, 34.5] * 12, 35)
+    p += [(34.5, 34.8, 31.0, 34.2)]  # 07:50 UTC (London): wick below the Asia low, back above it
+    p += seg([39.0, 44.0], 34.2)  # displacement through the swing high 38: BOS_bull with displacement
+    return p + seg([42, 39, 36, 34, 33], 44)
+
+
+SLICES = ("slice_crt", "slice_silver_bullet", "slice_2022_model", "slice_unicorn", "slice_amd")
+
+
+def slices(res):
+    r = res.candidates.row(0, named=True)
+    return {k: r[k] for k in SLICES}
+
+
+def only(*names):
+    return {k: k in names for k in SLICES}
+
+
+def test_slice_crt_matches_an_independent_h1_aggregation(long_res, short_res):
+    b = bars_of(long_path())
+    h1 = b.group_by_dynamic("ts_open", every="1h", closed="left").agg(l=pl.col("mid_l").min(), h=pl.col("mid_h").max(), c=pl.col("mid_c").last())
+    c1, c2 = (h1.filter(pl.col("ts_open") == dt.datetime(2024, 1, 2, hh, tzinfo=UTC)).row(0, named=True) for hh in (7, 8))
+    assert c2["l"] < c1["l"] and c1["l"] < c2["c"] < c1["h"]  # the 08:00 candle swept C1's low and closed back inside
+    assert slices(long_res)["slice_crt"] is True
+    assert short_res.candidates["slice_crt"][0] is True  # mirror: swept C1's high, closed back inside
+    # H4: the sweep's candle (06:00-10:00 UTC) is still forming at S4, so the setup cannot be called a CRT yet
+    assert run(long_path(), crt_htf="H4").candidates["slice_crt"].to_list() == [False]
+
+
+def test_slice_silver_bullet_needs_an_fvg_zone_in_one_ny_window():
+    in_window = dt.datetime(2024, 1, 2, 10, 55, tzinfo=UTC)  # S3 15:05 and S4 15:10 UTC = 10:05/10:10 NY
+    assert slices(run(long_path(), start=in_window, use_ob=False)) == only("slice_crt", "slice_silver_bullet")
+    assert slices(run(long_path(), start=in_window))["slice_silver_bullet"] is False  # OB zone, no FVG
+    assert slices(run(long_path(), use_ob=False))["slice_silver_bullet"] is False  # 04:10 NY is outside the windows
+
+
+def test_slice_2022_model_needs_displaced_fvg_and_one_killzone():
+    assert slices(run(long_path(), use_ob=False)) == only("slice_crt", "slice_2022_model")
+    assert slices(run(long_path()))["slice_2022_model"] is False  # OB zone
+    sb = dt.datetime(2024, 1, 2, 10, 55, tzinfo=UTC)  # sweep in NY AM, entry in London close: not one killzone
+    assert slices(run(long_path(), start=sb, use_ob=False))["slice_2022_model"] is False
+
+
+def test_slice_unicorn_is_the_ob_fvg_intersection():
+    res = run(unicorn_path())
+    r = res.candidates.row(0, named=True)
+    assert r["zone_type"] == "ob+fvg" and r["zone_top"] == pytest.approx(1.1006) and r["zone_bottom"] == pytest.approx(1.10025)
+    assert r["s3_event_id"].split("|")[0].startswith("ob:") and r["s3_event_id"].split("|")[1].startswith("fvg:") and slices(res)["slice_unicorn"] is True
+    assert slices(run(long_path()))["slice_unicorn"] is False  # OB and FVG disjoint
+
+
+def test_slice_amd_london_sweep_of_the_asia_low():
+    start = dt.datetime(2024, 1, 1, 22, 30, tzinfo=UTC)
+    res = run(amd_path(), start=start, s1_groups=("asia",))
+    r = res.candidates.row(0, named=True)
+    assert r["s1_event_id"] == "swp:M5:reg:M5:asia_low:2024-01-01" and r["killzone"] == "london"
+    assert slices(res) == only("slice_amd")
+    assert slices(run(long_path()))["slice_amd"] is False
