@@ -2,7 +2,7 @@
 """brain — shared, self-compacting context for every agent working on this repo.
 
 BRAIN.md lives on the orphan `brain` branch, checked out once as its own worktree
-(default: ../<repo>-brain). Every agent on every branch reads and writes that one
+(default: <repo>/.brain, git-ignored). Every agent on every branch reads and writes that one
 physical file, so coordination is visible instantly instead of after a merge.
 
 All writes go through this script: lock -> (pull) -> read -> modify -> write -> commit
@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BRANCH = "brain"
+NESTED_DIRS = ("/.brain/", "/.worktrees/")  # brain + agent worktrees live inside the main checkout
 BUDGET = int(os.environ.get("BRAIN_BUDGET", "250"))          # max lines in BRAIN.md
 STALE_CLAIM_HOURS = int(os.environ.get("BRAIN_STALE_HOURS", "72"))
 MSG_MAX_DAYS = 14
@@ -295,7 +296,7 @@ def cmd_init(a):
     if existing and (existing / "BRAIN.md").exists():
         print(f"brain already initialized at {existing}")
     else:
-        path = Path(a.path) if a.path else main_root().parent / f"{main_root().name}-brain"
+        path = Path(a.path) if a.path else main_root() / ".brain"
         if path.exists() and any(path.iterdir()):
             raise BrainError(f"{path} exists and is not empty")
         if git_ok("show-ref", "--verify", "--quiet", f"refs/heads/{BRANCH}"):
@@ -310,6 +311,15 @@ def cmd_init(a):
             git("add", "-A", cwd=path)
             git("commit", "--quiet", "-m", "brain: initialize", cwd=path)
         print(f"brain initialized at {path}")
+    # Brain and agent worktrees nest inside the main checkout; keep them out of every branch's
+    # status regardless of which branch's .gitignore is checked out.
+    exclude = common_dir() / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    have = exclude.read_text().splitlines() if exclude.exists() else []
+    missing = [p for p in NESTED_DIRS if p not in have]
+    if missing:
+        with open(exclude, "a") as ef:
+            ef.write("".join(f"{p}\n" for p in missing))
     hooks = main_root() / ".githooks"
     if hooks.is_dir() and git("config", "--get", "core.hooksPath", check=False) != ".githooks":
         git("config", "core.hooksPath", ".githooks")
@@ -639,7 +649,7 @@ def cmd_hook_precommit(a):
         raise SystemExit(1)
     if branch in PROTECTED_BRANCHES:
         block(f"no direct commits on `{branch}`. Work on a feature branch:\n"
-              f"  git worktree add ../{main_root().name}-<slug> -b feat/<slug> {branch}")
+              f"  git worktree add .worktrees/<slug> -b feat/<slug> {branch}")
     d = find_brain_dir()
     if d is None or not (d / "BRAIN.md").exists():
         block("brain not initialized in this clone. Run: scripts/brain init")

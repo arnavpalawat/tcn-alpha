@@ -30,7 +30,7 @@ class BrainTest(unittest.TestCase):
         self.sh("git", "add", "-A")
         self.sh("git", "commit", "-qm", "init")  # hooks not active yet
         self.brain("init")  # enables core.hooksPath=.githooks
-        self.bdir = self.tmp / "proj-brain"
+        self.bdir = self.repo / ".brain"
 
     def feature(self, name="feat/x", agent="a1", files=("src",)):
         """Feature worktree with a claim; returns its path."""
@@ -69,7 +69,11 @@ class BrainTest(unittest.TestCase):
         # orphan: brain branch shares no history with main
         r = self.sh("git", "merge-base", "main", "brain", check=False)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("proj-brain", self.brain("path").stdout)
+        self.assertIn(str(self.repo / ".brain"), self.brain("path").stdout)
+        # nested brain/worktrees never show up as untracked in the main checkout
+        (self.repo / ".worktrees").mkdir()
+        (self.repo / ".worktrees" / "junk").write_text("x")
+        self.assertEqual(self.sh("git", "status", "--porcelain").stdout, "")
         # idempotent
         self.assertIn("already initialized", self.brain("init").stdout)
 
