@@ -371,3 +371,36 @@ def test_displacement_deterministic():
     a = de.displacement_experiment(b, ev, de.constant_cost(0.6), horizons=(4,), n_boot=100, seed=3, log=False)
     c = de.displacement_experiment(b, ev, de.constant_cost(0.6), horizons=(4,), n_boot=100, seed=3, log=False)
     assert a[0].equals(c[0]) and a[1].equals(c[1]) and a[2] == c[2]
+
+
+# ------------------------------------------------------------------------------------------ runner, report, entry point
+
+def test_run_all_logs_every_comparison_and_writes_reports(tmp_path):
+    from tcn_alpha.smc.core import run_detector
+    from tcn_alpha.smc.displacement import Displacement
+    from tcn_alpha.smc.sweep import SweepDetector
+    b = bars_from_closes(disp_path(12_000, cont_pips=1.0, seed=31), wick=0.00005)
+    disp = run_detector(Displacement("M5", m=3.0), b)
+    sw = run_detector(SweepDetector("M5", N=3), b)
+    ev, up = pl.concat([disp.events, sw.events]), pl.concat([disp.state_updates, sw.state_updates])
+    log = tmp_path / "trials.jsonl"
+    res = de.run_all(b, ev, up, de.constant_cost(0.6), horizons=(3, 6), n_boot=50, seed=1, log_path=log)
+    n_cmp = sum(res[k].height for k in ("round_numbers", "sweep_outcomes", "displacement"))
+    assert n_cmp > 0 and len(trials.read_trials(log_path=log)) == n_cmp
+    assert {r["experiment"] for r in trials.read_trials(log_path=log)} <= {
+        "p2_6_round_numbers", "p2_6_sweep_outcomes", "p2_6_displacement"}
+    files = de.write_reports(res, tmp_path / "out")
+    assert all(f.exists() for f in files)
+    assert "| family |" in (tmp_path / "out" / "round_numbers.md").read_text()
+
+
+def test_markdown_blanks_nan_and_handles_empty():
+    df = pl.DataFrame({"a": [1.23456, float("nan"), None], "b": ["x", "y", "z"]})
+    md = de.to_markdown(df)
+    assert "| 1.235 | x |" in md and "|  | y |" in md and "|  | z |" in md
+    assert de.to_markdown(pl.DataFrame()) == "(empty)"
+
+
+def test_main_refuses_without_gate_confirmation(capsys):
+    with pytest.raises(SystemExit):
+        de.main(["--tf", "M5", "--start", "2018-01-01", "--end", "2018-02-01"])  # argparse stops before any import or read
