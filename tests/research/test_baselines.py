@@ -134,3 +134,37 @@ def test_consistency_check_catches_drift():
         bl.check_label_engine(tampered, bars, None, cfg, FixedCosts())
     with pytest.raises(AssertionError, match="drift"):  # engine and label priced with different costs
         bl.check_label_engine(lab, bars, None, cfg, FixedCosts(market=1.0 * PIP))
+
+
+# ---- matched random entries ---------------------------------------------------------------------
+def dec_idx(bars, known):
+    pos = {t: i for i, t in enumerate(bars["ts_close"].to_list())}
+    return np.array([pos[t] for t in known.to_list()])
+
+
+def test_random_entries_preserve_direction_distances_session_and_month():
+    bars, cands = make_world(5, n_days=60, n_cand=50)
+    cfg = bl.BaselineConfig(horizon=24, k_draws=4, seed=11, exclude_bars=12)
+    pl_ = bl.matched_random_entries(cands, bars, cfg)
+    assert pl_.height == cands.height * 4
+    real = {r["candidate_id"]: r for r in cands.iter_rows(named=True)}
+    kz = bl.killzone_labels(pl_["known_at"]).to_list()
+    for r, z in zip(pl_.iter_rows(named=True), kz):
+        o = real[r["real_id"]]
+        assert r["direction"] == o["direction"] and r["tf"] == o["tf"]
+        assert abs(abs(r["entry_ref"] - r["sl"]) - abs(o["entry_ref"] - o["sl"])) < 1e-12
+        assert abs(abs(r["tp"] - r["entry_ref"]) - abs(o["tp"] - o["entry_ref"])) < 1e-12
+        assert (r["tp"] - r["entry_ref"]) * r["direction"] > 0 > (r["sl"] - r["entry_ref"]) * r["direction"]
+        assert z == r["killzone"] == o["killzone"]  # same session / killzone
+        assert (r["known_at"].year, r["known_at"].month) == (o["known_at"].year, o["known_at"].month)
+
+
+def test_random_entries_avoid_real_candidates_and_are_deterministic():
+    bars, cands = make_world(5, n_days=60, n_cand=50)
+    cfg = bl.BaselineConfig(horizon=24, k_draws=6, seed=11, exclude_bars=12)
+    a, b = bl.matched_random_entries(cands, bars, cfg), bl.matched_random_entries(cands, bars, cfg)
+    assert a.equals(b)
+    assert not a.equals(bl.matched_random_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=6, seed=12)))
+    real_i, plc_i = dec_idx(bars, cands["known_at"]), dec_idx(bars, a["known_at"])
+    assert np.abs(plc_i[:, None] - real_i[None, :]).min() > cfg.exclude_bars
+    assert plc_i.max() + cfg.horizon <= bars.height - 1  # the whole horizon is visible

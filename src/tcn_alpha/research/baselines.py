@@ -229,3 +229,84 @@ def check_label_engine(labelled: pl.DataFrame, bars, s5: pl.DataFrame | None, cf
     if bad and raise_on_mismatch:
         raise AssertionError(f"label/engine drift on {len(bad)} candidate(s): {bad[:5]}")
     return rep
+
+
+# ---- placebo generators --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _Arr:
+    """One tf's bars as numpy arrays (times are UTC epoch microseconds)."""
+
+    open_us: np.ndarray
+    close_us: np.ndarray
+    mid_c: np.ndarray
+    ask_l: np.ndarray
+    bid_h: np.ndarray
+    kz: np.ndarray  # killzone name at each bar's ts_close
+    ym: np.ndarray  # UTC year*12 + month-1 at ts_close
+
+
+def _arrays(b: pl.DataFrame) -> _Arr:
+    tc = b["ts_close"]
+    return _Arr(b["ts_open"].dt.epoch("us").to_numpy(), tc.dt.epoch("us").to_numpy(),
+                ((b["bid_c"] + b["ask_c"]) / 2).to_numpy(), b["ask_l"].to_numpy(), b["bid_h"].to_numpy(),
+                killzone_labels(tc).to_numpy(), (tc.dt.year().cast(pl.Int64) * 12 + tc.dt.month() - 1).to_numpy())
+
+
+def _dt(us: int) -> dt.datetime:
+    return EPOCH + dt.timedelta(microseconds=int(us))
+
+
+def _placebo_frame(rows: list[dict]) -> pl.DataFrame:
+    schema = {"candidate_id": pl.String, "known_at": UTC_US, "tf": pl.String, "direction": pl.Int64,
+              "entry_ref": pl.Float64, "sl": pl.Float64, "tp": pl.Float64, "real_id": pl.String,
+              "draw": pl.Int64, "killzone": pl.String}
+    return pl.DataFrame(rows, schema=schema)
+
+
+def _placebo_row(r: dict, tag: str, k: int, j: int, A: _Arr) -> dict:
+    """Placebo candidate decided on bar j: same direction and SL/TP pip distances from its own entry_ref."""
+    d, ref = int(r["direction"]), float(A.mid_c[j])
+    return {"candidate_id": f"{r['candidate_id']}#{tag}{k}", "known_at": _dt(A.close_us[j]), "tf": r["tf"],
+            "direction": d, "entry_ref": ref, "sl": ref - d * abs(r["entry_ref"] - r["sl"]),
+            "tp": ref + d * abs(r["tp"] - r["entry_ref"]), "real_id": r["candidate_id"], "draw": k,
+            "killzone": str(A.kz[j])}
+
+
+def _decision_idx(A: _Arr, known_at: pl.Series) -> np.ndarray:
+    """Index of the bar before the first bar opening at/after known_at (the label's entry bar minus one)."""
+    return np.searchsorted(A.open_us, known_at.dt.epoch("us").to_numpy(), side="left") - 1
+
+
+def matched_random_entries(real: pl.DataFrame, bars, cfg: BaselineConfig,
+                           exclude_from: pl.DataFrame | None = None) -> pl.DataFrame:
+    """`cfg.k_draws` placebo entries per real candidate, seeded by `cfg.seed` (deterministic).
+
+    Matched: direction, SL and TP distance in price from the entry reference, tf, horizon (via the common
+    labeller), killzone label and UTC calendar month of the decision bar. The decision bar is a random bar
+    of the same tf with that killzone and month whose entry bar and full horizon are visible, and which is
+    farther than `cfg.exclude_bars` from the decision bar of ANY candidate in `exclude_from` (default
+    `real`; pass the full unfiltered set so warmup/censored candidates also protect their neighbourhood).
+    A candidate whose killzone/month has no eligible bar gets no placebo (visible as missing real_id)."""
+    check_candidates(real)
+    rng = np.random.default_rng(cfg.seed)
+    real = real.sort("known_at", "candidate_id")
+    ex_all = real if exclude_from is None else exclude_from
+    rows: list[dict] = []
+    for tf in real["tf"].unique(maintain_order=True):
+        A = _arrays(_bars_for(bars, tf))
+        n = len(A.close_us)
+        excl = np.zeros(n, dtype=bool)
+        for i in _decision_idx(A, ex_all.filter(pl.col("tf") == tf)["known_at"]):
+            excl[max(0, i - cfg.exclude_bars) : max(0, i + cfg.exclude_bars + 1)] = True
+        ok = ~excl & (np.arange(n) + cfg.horizon <= n - 1)
+        sub = real.filter(pl.col("tf") == tf)
+        kz = killzone_labels(sub["known_at"]).to_list()
+        ym = (sub["known_at"].dt.year().cast(pl.Int64) * 12 + sub["known_at"].dt.month() - 1).to_list()
+        pools: dict[tuple, np.ndarray] = {}
+        for r, z, m in zip(sub.iter_rows(named=True), kz, ym):
+            pool = pools.setdefault((z, m), np.flatnonzero(ok & (A.kz == z) & (A.ym == m)))
+            if pool.size == 0:
+                continue
+            for k, j in enumerate(rng.choice(pool, size=cfg.k_draws, replace=pool.size < cfg.k_draws)):
+                rows.append(_placebo_row(r, "r", k, int(j), A))
+    return _placebo_frame(rows)
