@@ -1,10 +1,14 @@
+import datetime as dt
 import math
 
 import pytest
 
 from tcn_alpha.live import risk
+from tcn_alpha.live.feed import Health
 
+UTC = dt.timezone.utc
 CFG = risk.RiskConfig()
+WED = dt.datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
 
 
 def test_kelly_formula_and_bounds():
@@ -49,3 +53,76 @@ def test_units_quote_and_base_usd_and_leverage_cap():
     assert risk.units_for_risk(10_000, 0.005, 1.1, 1.1, "EUR_USD") == 0
     with pytest.raises(ValueError):
         risk.units_for_risk(10_000, 0.005, 0.85, 0.84, "EUR_GBP")
+
+
+def test_fx_day_rolls_at_17_ny():
+    assert risk.fx_day(dt.datetime(2026, 12, 16, 21, 59, tzinfo=UTC)) == dt.date(2026, 12, 16)  # 16:59 EST
+    assert risk.fx_day(dt.datetime(2026, 12, 16, 22, 0, tzinfo=UTC)) == dt.date(2026, 12, 17)   # 17:00 EST
+
+
+def gate(m, inst="EUR_USD", open_=None, health=None, now=WED):
+    return m.check_entry(inst, 1.1000, 1.0980, now, open_ or {}, health)
+
+
+def test_happy_path_and_exposure_rules():
+    m = risk.RiskManager(equity=10_000)
+    d = gate(m)
+    assert d.allowed and d.units == 25_000 and d.sizing_mode == "fixed"
+    assert not gate(m, open_={"EUR_USD": 1}).allowed  # FIFO/no-hedging: one per pair
+    assert gate(m, open_={"GBP_USD": 1}).allowed
+    d = gate(m, open_={"GBP_USD": 1, "USD_JPY": 1})
+    assert not d.allowed and any("2 positions" in r for r in d.reasons)
+
+
+def test_drawdown_kill_needs_human_reenable():
+    m = risk.RiskManager(equity=10_000)
+    m.update_equity(11_000)
+    m.update_equity(9_950)  # 9.55% from peak: still fine
+    assert gate(m).allowed
+    m.update_equity(9_890)  # 10.09% -> killed
+    assert not gate(m).allowed and m.killed.startswith("max_drawdown")
+    m.update_equity(11_500)  # recovery does not auto-clear
+    assert not gate(m).allowed
+    with pytest.raises(PermissionError):
+        m.reenable("yes")
+    m.reenable("I have reviewed the kill reason")
+    assert gate(m).allowed and m.drawdown == 0
+
+
+def test_daily_loss_limit_resets_next_fx_day():
+    m = risk.RiskManager(equity=10_000)
+    m.record_close(-1.0, WED)
+    m.record_close(-1.0, WED + dt.timedelta(hours=1))
+    assert not gate(m, now=WED + dt.timedelta(hours=2)).allowed
+    next_day = WED + dt.timedelta(hours=8)  # 23:00 UTC = 18:00 EST: next FX day
+    assert gate(m, now=next_day).allowed
+
+
+def test_feed_health_blocks_entries_only_while_unhealthy():
+    m = risk.RiskManager(equity=10_000)
+    assert not gate(m, health=Health(False, ("stale:EUR_USD",))).allowed
+    assert gate(m, health=Health(True, ())).allowed
+
+
+def test_divergence_kills_on_expectancy_and_slippage():
+    base = risk.BacktestBaseline(mean_R_p5=0.0, assumed_slippage_pips=0.2)
+    m = risk.RiskManager(equity=10_000, baseline=base)
+    for i in range(29):
+        m.record_close(-0.5, WED + dt.timedelta(days=i))
+    assert m.killed is None  # needs 30 live trades
+    m.record_close(-0.5, WED + dt.timedelta(days=30))
+    assert m.killed and m.killed.startswith("divergence: live mean R")
+    m2 = risk.RiskManager(equity=10_000, baseline=base)
+    for _ in range(30):
+        m2.record_slippage(0.5)  # 0.5 > 2 x 0.2
+    assert m2.killed and "slippage" in m2.killed
+    m3 = risk.RiskManager(equity=10_000, baseline=base)
+    for _ in range(30):
+        m3.record_close(0.3, WED, live=False)  # backtest/paper history feeds sizing, not divergence
+    assert m3.killed is None and not m3.live_R
+
+
+def test_non_positive_edge_blocks_with_reason():
+    m = risk.RiskManager(equity=10_000, closed_R=[-1.0] * 20 + [1.0] * 15)
+    d = gate(m)
+    assert not d.allowed and "non_positive_edge_estimate" in d.reasons
