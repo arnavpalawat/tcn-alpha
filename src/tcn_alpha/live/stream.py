@@ -120,6 +120,45 @@ class LiveEngine:
         return sorted(out, key=lambda lb: (lb.bar["ts_close"], order[lb.tf]))
 
 
+class CandlePoller:
+    """Polls OANDA for COMPLETED S5 candles after the last one delivered (same endpoint and decoder as history).
+
+    `grace` keeps the watermark behind wall-clock time so a candle that completes but is published a few seconds
+    late is still fetched before its bucket is finalized (a late one raises LateCandleError downstream)."""
+
+    def __init__(self, client: OandaClient, instrument: str, start: dt.datetime, granularity: str = "S5",
+                 grace: dt.timedelta = dt.timedelta(seconds=15), clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(UTC)):
+        self.client, self.instrument, self.granularity, self.grace, self.clock = client, instrument, granularity, grace, clock
+        self.cursor = start  # candles with ts >= cursor not yet delivered
+        self.max_window = dt.timedelta(hours=6)  # <= 5000 S5 candles per request
+
+    def poll(self) -> tuple[pl.DataFrame, dt.datetime]:
+        """Returns (new complete candles, watermark). Candles cover [old cursor, watermark)."""
+        now = self.clock() - self.grace
+        end = now - dt.timedelta(seconds=now.second % 5, microseconds=now.microsecond)  # 5 s grid
+        frames = []
+        while self.cursor < end:
+            stop = min(end, self.cursor + self.max_window)
+            lo, hi = int(self.cursor.timestamp()), int(stop.timestamp())
+            r = self.client.fetch_candles(self.instrument, self.granularity, lo, hi)
+            frames.append(candles.decode_day({"windows": [{"from": lo, "to": hi, "body": r.body.decode("utf-8")}]}))
+            self.cursor = stop
+        df = pl.concat(frames) if frames else candles.with_flags(pl.DataFrame(schema=candles.SCHEMA))
+        return df, max(end, self.cursor)
+
+
+def run(engine: LiveEngine, poller: CandlePoller, on_bar: Callable[[LiveBar], None], interval_s: float = 5.0,
+        sleep: Callable[[float], None] = time.sleep, max_polls: int | None = None) -> None:
+    """Poll forever (or `max_polls` times), pushing every completed bar through `on_bar`."""
+    n = 0
+    while max_polls is None or n < max_polls:
+        new, watermark = poller.poll()
+        for lb in engine.ingest(new, watermark):
+            on_bar(lb)
+        n += 1
+        sleep(interval_s)
+
+
 def bar_record(lb: LiveBar) -> str:
     """One JSON line per bar for logs (events summarized), stable keys."""
     evs = {n: [e.type for e in s.events] for n, s in lb.steps.items() if s.events}

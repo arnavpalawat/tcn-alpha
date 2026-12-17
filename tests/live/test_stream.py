@@ -129,3 +129,47 @@ def test_out_of_order_and_off_session_inputs():
     sat = synthetic_s5(dt.datetime(2015, 3, 7, 12, tzinfo=UTC), days=1, gap_p=0)  # Saturday: off-session
     b3 = stream.BarBuilder("M5")
     assert b3.add(sat) == [] and b3.advance(sat["ts"][-1] + dt.timedelta(hours=1)) == []
+
+
+class FakeClient:
+    """Serves synthetic candles like OANDA's candles endpoint ([from, to), complete only, UNIX times)."""
+
+    def __init__(self, s5: pl.DataFrame):
+        self.s5, self.calls = s5, []
+
+    def fetch_candles(self, inst, gran, lo, hi):
+        self.calls.append((lo, hi))
+        part = self.s5.filter((pl.col("ts").dt.epoch("s") >= lo) & (pl.col("ts").dt.epoch("s") < hi))
+        cs = [{"complete": True, "volume": r["volume"], "time": f"{int(r['ts'].timestamp())}.000000000",
+               "bid": {k: repr(r[f"bid_{k}"]) for k in "ohlc"}, "ask": {k: repr(r[f"ask_{k}"]) for k in "ohlc"}}  # exact floats
+              for r in part.iter_rows(named=True)]
+        return type("R", (), {"body": json.dumps({"instrument": inst, "granularity": gran, "candles": cs}).encode()})()
+
+
+def test_poller_chunks_catch_up_and_keeps_grace():
+    start = dt.datetime(2015, 3, 4, 0, tzinfo=UTC)
+    s5 = synthetic_s5(start, days=1, gap_p=0)
+    now = {"t": start + dt.timedelta(hours=13, seconds=17)}
+    client = FakeClient(s5)
+    poller = stream.CandlePoller(client, "EUR_USD", start, clock=lambda: now["t"])
+    new, wm = poller.poll()
+    assert wm == start + dt.timedelta(hours=13, seconds=0)  # 13:00:17 - 15 s grace, floored to 5 s
+    assert all(hi - lo <= 6 * 3600 for lo, hi in client.calls) and len(client.calls) == 3
+    assert new["ts"].max() < wm and new.height == 13 * 720
+    now["t"] += dt.timedelta(seconds=30)
+    new2, wm2 = poller.poll()
+    assert new2["ts"].min() == wm and wm2 == wm + dt.timedelta(seconds=30)
+
+
+def test_poller_feeds_engine_identically():
+    start = dt.datetime(2015, 3, 4, 0, tzinfo=UTC)
+    s5 = synthetic_s5(start, days=1, seed=9)
+    now = {"t": start}
+    poller = stream.CandlePoller(FakeClient(s5), "EUR_USD", start, clock=lambda: now["t"])
+    eng, out = stream.LiveEngine(["M5"], names=["fvg"]), []
+    while now["t"] < start + dt.timedelta(days=1, minutes=1):
+        now["t"] += dt.timedelta(seconds=random.Random(now["t"].minute).choice([5, 10, 35, 300]))
+        out += eng.ingest(*poller.poll())
+    ref = bars.make_bars(s5, "M5")
+    got = live_bars(out, "M5")
+    assert got.equals(ref.head(got.height)) and got.height >= ref.height - 1
