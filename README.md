@@ -59,15 +59,15 @@ OANDA 5-second bid/ask candles (EURUSD 2010→)
 
 ## Status
 
-_Last updated: 2026-12-17 · `main` @ 11555f0_
+_Last updated: 2026-12-17 · `main` @ ca0f2ee (after the tcn-alpha rename)_
 
 | Phase | State |
 |---|---|
-| 0 · Data | Scaffold, bar builder, news schedule, splits + holdout guard **done**. OANDA download/decode/QA in progress. Spread profile and cross-source check waiting on QA. |
-| 3 · Validation harness | Trial log, purged CV, DSR/PBO/SPA, synthetic verification **done**. **Gate 3 awaiting user.** |
-| 1 · Detectors | Framework + T1/T4/T5 harness, chart viewer, time features, level registry, swings, displacement, FVG, dealing range **done**. Structure BOS/CHoCH **in review** (post-CHoCH refinement d-aa6e). Order blocks, sweeps, HTF alignment next. |
+| 0 · Data | Scaffold, bar builder, news schedule, splits + open-once holdout guard **done**. Full OANDA S5 download/decode/QA in progress. Spread profile (P0.6) and cross-source check (P0.5, needs manual Dukascopy samples) waiting on QA. |
+| 3 · Validation harness | Trial log, purged walk-forward CV (now O(n log n)), DSR/PBO/SPA, synthetic verification **done**. **Gate 3 approved.** |
+| 1 · Detectors | Framework + T1/T4/T5 harness, chart viewer, time/session features, level registry, swings, displacement, FVG, dealing range, structure BOS/CHoCH (d-aa6e), equal highs/lows + sweep vs breakout **done**. Next: order blocks (P1.E1), HTF alignment (P1.C3), then Gate 1. |
 | 2 · Setups, labels, raw edge | Not started (needs Gate 0 / Gate 1). |
-| 4 · Models | Not started (needs Gate 2). Modal runner is ready to build. |
+| 4 · Models | Not started (needs Gate 2). Modal runner (P4.6) is ready to build. |
 | 5–7 · Holdout, practice, live | Not started. |
 
 Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain read Decisions`.
