@@ -6,11 +6,20 @@ that makes it knowable. The only later change is a StateUpdate {swept_at, swept_
 Levels: pdh/pdl, pwh/pwl, pmh/pml (mid extremes of the last COMPLETED FX day/week/month; known_at = the
 17:00-NY close bar, month = last FX day of the calendar month); asia/london/nyam _high/_low (session close
 bar; session = start < ts_close_ny <= end); round (k*50 pips, is_00 = k even, stop zone attrs); placebo (17-pip
-grid + offset); swing_high/low (SwingPivots events or instance). Grid levels are emitted lazily once when within
-`emit_range_pips` of close (side fixed then). If a closing bar is missing the level is emitted at the next
-period's first bar (attrs.late). The first period at stream start (idx 0) is partial and is NOT emitted.
-Breach (D3), tested on bars strictly AFTER creation: BSL ask_h > L + eps, SSL bid_l < L - eps,
-eps = max(0.1*ATR[t-1], spread_t + 0.2 pip). Sweep-vs-breakout and EQH/EQL are P1.E2, not here.
+grid + offset); swing_high/low (SwingPivots events, or swings="own" = a SwingPivots stepped by the registry itself;
+an externally stepped SwingPivots instance is refused: its lockstep with the registry cannot be verified). Grid
+levels are emitted lazily once when within `emit_range_pips` of close (side fixed then). If a closing bar is missing
+the level is emitted at the next period's first bar (attrs.late). The first period at stream start is not emitted.
+Breach (D3): BSL ask_h > L + eps, SSL bid_l < L - eps, eps = max(0.1*ATR[t-1], spread_t + 0.2 pip); a NaN/inf spread
+raises ValueError (the spread term must never silently vanish). Normally tested on bars strictly AFTER creation.
+Creation-bar test (user decision #3): a level whose creation bar did not itself define it is also tested against
+that bar, after emission; if already traded through it gets a StateUpdate at the creation bar and never enters the
+unswept books/features. Tested at creation: round, placebo, swing (lazy/late releases: the bar is not the level's
+own extreme) and any period/session level emitted late (attrs.late: the emitting bar belongs to the next period).
+NOT tested: on-time period/session levels, whose closing bar defines the extreme (it would trivially "breach" it).
+Session levels need a TF that divides every session edge counted from the 17:00 NY FX-day open (M1..H1);
+otherwise ValueError, unless session_levels=False (then no session levels, running features NaN). Period levels
+(pd/pw/pm) work on any TF. Sweep-vs-breakout and EQH/EQL are P1.E2, not here.
 Features (distance = level - close on mid; ATR = ATR[t-1]; NaN if unavailable; nearest = unswept):
 reg_{g}_{bsl|ssl}_dist_{pips|atr} for g in GROUPS; reg_{bsl|ssl}_dist_{pips|atr} and _age (non-placebo);
 reg_n_within_1atr; reg_dist_{00|50}_{pips|atr}; reg_crossed_round_m; reg_bars_since_round_cross;
@@ -29,6 +38,7 @@ from zoneinfo import ZoneInfo
 
 from tcn_alpha.smc.core import Bar, Detector, Event, StateUpdate, Step
 from tcn_alpha.smc.indicators import ATR
+from tcn_alpha.smc.sessions import check_tf_divides
 from tcn_alpha.smc.swings import SwingPivots
 
 NY = ZoneInfo("America/New_York")
@@ -69,6 +79,9 @@ class _Book:
         out, self.px = self.px[i:], self.px[:i]
         return out
 
+    def remove(self, price: float, eid: str) -> None:
+        del self.px[bisect.bisect_left(self.px, (price, eid))]
+
     def nearest(self, x: float) -> tuple[float, str] | None:
         if not self.px:
             return None
@@ -105,7 +118,7 @@ class _Meta:
 class _SwingFeed:
     events: list[Event] = field(default_factory=list)
     ptr: int = 0
-    inst_ptr: dict[str, int] = field(default_factory=dict)
+    inst_ptr: dict[str, int] = field(default_factory=dict)  # own-SwingPivots read pointer per scale
 
 
 class LevelRegistry(Detector):
@@ -114,7 +127,8 @@ class LevelRegistry(Detector):
     def __init__(self, tf: str, *, pip: float = 0.0001, atr_n: int = 14, spread_col: str = "spread_mean",
                  emit_range_pips: float = 50.0, stop_zone_pips: tuple[float, float] = (5.0, 10.0),
                  placebo_spacing_pips: float = 17.0, placebo_offset_pips: float = 5.0, cross_m: int = 12,
-                 swings: Iterable[Event] | SwingPivots | Literal["own"] | None = None, n_int: int = 3, n_ext: int = 15) -> None:
+                 swings: Iterable[Event] | Literal["own"] | None = None, n_int: int = 3, n_ext: int = 15,
+                 session_levels: bool = True) -> None:
         super().__init__(tf)
         self.pip, self.spread_col, self.emit_range = pip, spread_col, emit_range_pips * pip
         self.stop_zone = stop_zone_pips
@@ -133,6 +147,10 @@ class LevelRegistry(Detector):
         self._swing = _SwingFeed()
         self._swing_src: SwingPivots | None = None
         self._swing_seen: set[str] = set()
+        self._fresh: list[str] = []  # ids created this bar that must also be tested against this bar (see docstring)
+        self.session_levels = session_levels
+        if session_levels:
+            check_tf_divides(tf, [e for ab in SESSIONS.values() for e in ab], "LevelRegistry session levels (pass session_levels=False)")
         self._own_swings = isinstance(swings, str)
         if self._own_swings:
             # swings="own": the registry builds and steps its own SwingPivots (same bar, BEFORE _emit_swings), so a swing
@@ -141,7 +159,8 @@ class LevelRegistry(Detector):
                 raise ValueError(f"swings must be events, a SwingPivots, 'own' or None, got {swings!r}")
             self._swing_src = SwingPivots(tf, n_int=n_int, n_ext=n_ext, atr_n=atr_n)
         elif isinstance(swings, SwingPivots):
-            self._swing_src = swings
+            raise TypeError('an externally stepped SwingPivots instance is not supported (breaches/releases would lag a bar); '
+                            'pass swings="own" or its events')
         elif swings is not None:
             self._swing.events = sorted((e for e in swings if e.type in ("swing_high", "swing_low")), key=lambda e: e.known_at)
 
@@ -153,7 +172,7 @@ class LevelRegistry(Detector):
 
     # ------------------------------------------------------------------ creation
     def _add(self, out: list[Event], level_type: str, group: str, side: str, price: float, key: str,
-             anchor_at: dt.datetime, ts: dt.datetime, attrs: dict) -> None:
+             anchor_at: dt.datetime, ts: dt.datetime, attrs: dict, check: bool = True) -> None:
         eid = f"{self.name}:{self.tf}:{level_type}:{key}"
         if eid in self._events:
             return
@@ -164,6 +183,8 @@ class LevelRegistry(Detector):
         self._meta[eid] = _Meta(self._idx, group, side)
         self._books[(group, side)].add(price, eid)
         out.append(ev)
+        if check:
+            self._fresh.append(eid)
 
     def _advance(self, name: str, key: object, bar: Bar, ts: dt.datetime, is_end: bool) -> list[tuple]:
         """Fold this bar into aggregate `name`; return finished periods as (key, hi, hi_ts, lo, lo_ts, late, partial)."""
@@ -189,8 +210,8 @@ class LevelRegistry(Detector):
         if partial:
             return
         hn, ln, grp = names
-        self._add(out, hn, grp, BSL, hi, f"{key_s}", hi_ts, ts, {"late": late, "period": key_s, **extra})
-        self._add(out, ln, grp, SSL, lo, f"{key_s}", lo_ts, ts, {"late": late, "period": key_s, **extra})
+        self._add(out, hn, grp, BSL, hi, f"{key_s}", hi_ts, ts, {"late": late, "period": key_s, **extra}, check=late)
+        self._add(out, ln, grp, SSL, lo, f"{key_s}", lo_ts, ts, {"late": late, "period": key_s, **extra}, check=late)
 
     def _periods(self, out: list[Event], ts: dt.datetime, bar: Bar) -> dict:
         loc = ts.astimezone(NY)
@@ -205,7 +226,8 @@ class LevelRegistry(Detector):
             for fin in self._advance(k, key, bar, ts, end):
                 n = _PERIOD_NAMES[k]
                 self._emit_pair(out, (n[0], n[1], n[2]), fin[0], fin, ts, {})
-        # sessions
+        if not self.session_levels:
+            return {f"reg_{s}_running_{hl}": _NAN for s in SESSIONS for hl in ("high", "low")}
         midnight = loc.time() == dt.time(0)
         m = 24 * 60 if midnight else loc.hour * 60 + loc.minute + (loc.second > 0)
         sdate = loc.date() - dt.timedelta(days=1) if midnight else loc.date()
@@ -248,7 +270,7 @@ class LevelRegistry(Detector):
             e = f.events[f.ptr]
             f.ptr += 1
             pend.append((e.event_id, e.direction, e.price, e.anchor_at, {"scale": e.attrs.get("scale")}))
-        if self._swing_src is not None:
+        if self._swing_src is not None:  # own SwingPivots, stepped just before this call
             for sc in self._swing_src.scales:  # a pivot is knowable at its anchor idx + n, by OUR bar counter
                 p = f.inst_ptr.get(sc.name, 0)
                 while p < len(sc.pivots) and sc.pivots[p].anchor_idx + sc.n <= self._idx:
@@ -266,6 +288,9 @@ class LevelRegistry(Detector):
 
     # ------------------------------------------------------------------ step
     def _step(self, bar: Bar) -> Step:
+        spread = bar[self.spread_col]
+        if not math.isfinite(spread):
+            raise ValueError(f"reg: non-finite {self.spread_col} at {bar['ts_close']}; eps would silently drop its spread term")
         self._idx += 1
         ts, close = bar["ts_close"], bar["mid_c"]
         atr = self._atr.value  # ATR[t-1]: read BEFORE this bar is fed
@@ -274,7 +299,7 @@ class LevelRegistry(Detector):
         updates: list[StateUpdate] = []
 
         # 1. breaches, against levels created on EARLIER bars only
-        eps = max(0.1 * atr if atr_ok else 0.0, bar[self.spread_col] + 0.2 * self.pip)
+        eps = max(0.1 * atr if atr_ok else 0.0, spread + 0.2 * self.pip)
         hit: list[str] = []
         for (g, side), book in self._books.items():
             popped = book.pop_below(bar["ask_h"] - eps) if side == BSL else book.pop_above(bar["bid_l"] + eps)
@@ -289,6 +314,13 @@ class LevelRegistry(Detector):
         running = self._periods(events, ts, bar)
         self._emit_grids(events, ts, close)
         self._emit_swings(events, ts)
+        for eid in sorted(self._fresh):  # creation-bar test: already traded through when it became knowable
+            m, px = self._meta[eid], self._events[eid].price
+            if px < bar["ask_h"] - eps if m.side == BSL else px > bar["bid_l"] + eps:
+                self._books[(m.group, m.side)].remove(px, eid)
+                m.swept_at = ts
+                updates.append(StateUpdate(eid, ts, {"swept_at": ts, "swept_kind": "breach"}))
+        self._fresh.clear()
 
         # 3. features
         f = self._features(close, atr if atr_ok else None)
