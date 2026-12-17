@@ -90,6 +90,28 @@ scripts/brain replace-section Contracts --archive-old < /tmp/c.md
   `scripts/brain release <w-id> --reason "…"` if you abandon the task.
 - Before you merge or open a PR, re-read Contracts and Messages so you don't merge against a stale contract.
 
+## Subagents: parallelize by default
+
+Spin up subagents whenever work can be split. Run independent pieces at the same time (launch them in one
+message) instead of doing them one after another. You stay the lead: you split the work, brief each
+subagent, check what comes back, and own the integration, the commits and the brain updates.
+
+- **Read-only work (always delegate when it fans out):** codebase exploration, research, reading
+  several files or papers, cross-checking a spec, reviewing a diff with fresh eyes.
+- **Writing work (delegate when the files are disjoint):** each writing subagent gets an explicit file
+  list *inside your claim* that no other subagent touches. Overlapping files → do it sequentially
+  or yourself. Larger independent pieces get their own worktree and branch
+  (`git worktree add .worktrees/<slug> -b feat/<slug> main`), their own `scripts/brain claim`, and the
+  normal protocol. The roadmap's work packages are the natural unit for this.
+- **Brief like a peer:** each subagent starts with only what you tell it. Give it the goal, the files
+  and contracts to read (point to `BRAIN.md`, `docs/smc-spec.md` and so on), what's already ruled out,
+  its exact scope, and the output format you want back.
+- **Verify before you rely on it:** a subagent report is a claim, not proof. Run the tests, read the
+  diff, and spot-check citations before you commit or record anything in the brain.
+- **Single writer for shared state:** only the lead agent commits on its branch and writes to the brain
+  (claims, `done`, `msg`, `decide`, `replace-section`), so subagents never race on the lock or the claim.
+- **Don't spawn for trivia:** a lookup you can do in one or two tool calls is faster done directly.
+
 ## What belongs in the brain
 
 Write what a *fresh* agent needs to avoid duplicate work and broken integrations. Nothing more.
