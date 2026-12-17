@@ -6,6 +6,11 @@ Columns: event_id, type, direction, tf, known_at, anchor_at, price | top/bottom,
 Timing contract: an item is drawn from `known_at`. `anchor_at` is only used for the optional
 confirmation-lag connector. An end-of-life time comes from state["ended_at"], else the earliest of
 the *_at keys in END_KEYS. No end time means "still alive at the end of the chart".
+
+`event.state` is the INITIAL state only. Later changes arrive as an append-only `state_updates` frame
+(event_id, known_at, changes: JSON string / dict / struct). `parse_events(..., state_updates=, as_of=)`
+folds, per event in known_at order, only updates with known_at <= as_of (the chart end), so nothing
+from after the chart is visible. An update stamped before its event's known_at is a look-ahead error.
 """
 
 from __future__ import annotations
@@ -69,16 +74,45 @@ def _end_time(state: dict) -> dt.datetime | None:
     return min(ends) if ends else None
 
 
-def parse_events(events: pl.DataFrame, level_types: frozenset[str] = LEVEL_TYPES) -> list[Item]:
+UPDATE_REQUIRED = ("event_id", "known_at", "changes")
+
+
+def _group_updates(events: pl.DataFrame, updates: pl.DataFrame, as_of: dt.datetime | None) -> dict[str, list[dict]]:
+    """event_id -> changes dicts with known_at <= as_of, in known_at order (stable for ties)."""
+    missing = [c for c in UPDATE_REQUIRED if c not in updates.columns]
+    if missing:
+        raise ValueError(f"state_updates missing columns: {missing}")
+    born = {str(r["event_id"]): to_utc(r["known_at"]) for r in events.iter_rows(named=True)}
+    rows = []
+    for i, r in enumerate(updates.iter_rows(named=True)):
+        eid, at = str(r["event_id"]), to_utc(r["known_at"])
+        if eid not in born:
+            raise ValueError(f"state update for unknown event {eid}")
+        if at < born[eid]:
+            raise ValueError(f"{eid}: state update known_at {at} precedes event known_at {born[eid]} (look-ahead)")
+        if as_of is None or at <= as_of:
+            rows.append((at, i, eid, _as_dict(r["changes"])))
+    out: dict[str, list[dict]] = {}
+    for _, _, eid, ch in sorted(rows, key=lambda x: (x[0], x[1])):
+        out.setdefault(eid, []).append(ch)
+    return out
+
+
+def parse_events(events: pl.DataFrame, level_types: frozenset[str] = LEVEL_TYPES, *,
+                 state_updates: pl.DataFrame | None = None, as_of: Any = None) -> list[Item]:
     missing = [c for c in REQUIRED if c not in events.columns]
     if missing:
         raise ValueError(f"events missing columns: {missing}")
+    folded = (_group_updates(events, state_updates, None if as_of is None else to_utc(as_of))
+              if state_updates is not None and state_updates.height else {})
     items = []
     for r in events.iter_rows(named=True):
         known, anchor = to_utc(r["known_at"]), to_utc(r["anchor_at"])
         if known < anchor:
             raise ValueError(f"{r['event_id']}: known_at {known} precedes anchor_at {anchor} (look-ahead)")
         state, attrs = _as_dict(r.get("state")), _as_dict(r.get("attrs"))
+        for ch in folded.get(str(r["event_id"]), ()):
+            state = {**state, **ch}
         end = _end_time(state)
         if end is not None and end < known:
             raise ValueError(f"{r['event_id']}: ended_at {end} precedes known_at {known}")

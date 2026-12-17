@@ -58,6 +58,7 @@ def _rangebreaks(ts: list[dt.datetime]) -> list[dict]:
 def build_figure(bars: pl.DataFrame, events: pl.DataFrame | None, start: Any, end: Any, tf: str, *,
                  sessions: Sequence[Window] = (), show_anchor: bool = True, show_spread: bool = False,
                  show_band: bool = False, include_other_tfs: bool = False,
+                 state_updates: pl.DataFrame | None = None,
                  level_types: frozenset[str] = LEVEL_TYPES, title: str | None = None) -> go.Figure:
     t0, t1 = to_utc(start), to_utc(end)
     if t1 < t0:
@@ -97,7 +98,7 @@ def build_figure(bars: pl.DataFrame, events: pl.DataFrame | None, start: Any, en
                                  marker={"size": 10, "symbol": "square", "color": w.color.replace("0.1", "0.5")}))
 
     if events is not None and events.height:
-        _draw_events(fig, parse_events(events, level_types), tf, t0, t1, ts, show_anchor, include_other_tfs)
+        _draw_events(fig, parse_events(events, level_types, state_updates=state_updates, as_of=t1), tf, t0, t1, ts, show_anchor, include_other_tfs)
 
     fig.update_xaxes(rangebreaks=_rangebreaks(ts))
     return fig
