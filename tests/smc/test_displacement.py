@@ -76,3 +76,45 @@ def test_spread_flag_p90_prior_window_only():
 def test_contract_t1_t4_t5():
     assert_detector_contract(lambda: Displacement("M5"), random_bars(400, seed=0))
     assert_detector_contract(lambda: Displacement("M5", m=1.0, r=0.5), random_bars(300, seed=9))
+
+
+# ---- exact boundaries on dyadic prices: every TR / ATR / body is exactly representable, so == is exact
+U = 2.0 ** -10  # ATR(14) of the bars below, exactly
+DY = [(1.0, 1.0 + U / 2, 1.0 - U / 2, 1.0)] * 14
+
+
+def dfeats(extra, **kw):
+    return run_detector(Displacement("M5", **kw), make_bars(DY + extra)).features
+
+
+def test_dyadic_atr_is_exact():
+    assert dfeats([(1.0, 1.0 + 2 * U, 1.0, 1.0 + 2 * U)])["disp_score"][14] == 2.0  # body 2U / ATR U
+
+
+def test_body_boundary_is_inclusive_m_times_atr():
+    body = 1.5 * U  # == m*ATR exactly; range == body (ratio 1)
+    assert dfeats([(1.0, 1.0 + body, 1.0, 1.0 + body)])["disp"][14] == 1
+    below = body - 2.0 ** -40
+    assert dfeats([(1.0, 1.0 + below, 1.0, 1.0 + below)])["disp"][14] == 0
+
+
+def test_body_range_ratio_boundary_is_inclusive_r():
+    body = 1.5 * U
+    bar = [(1.0, 1.0 + body + U / 2, 1.0, 1.0 + body)]  # range 2U -> ratio exactly 0.75
+    assert dfeats(bar, r=0.75)["disp"][14] == 1
+    assert dfeats(bar, r=0.75 + 1e-12)["disp"][14] == 0
+
+
+def test_disp_move_boundary_is_inclusive_move_mult_times_atr():
+    up = [(1.0, 1.0 + U, 1.0, 1.0 + U), (1.0 + U, 1.0 + 2 * U, 1.0 + U, 1.0 + 2 * U)]  # bodies U, U; ATR stays U
+    f = dfeats(up)
+    assert f["disp"][14:].sum() == 0 and f["disp_move"][14:].to_list() == [0, 1]  # run 2U == 2.0*ATR exactly
+    assert dfeats(up, move_mult=2.0 + 1e-9)["disp_move"][15] == 0
+
+
+def test_spread_flag_percentile_excludes_current_bar():
+    # 50 prior spreads: 45 x 1e-4, 5 x 5e-4 -> prior p90 = 1e-4. A 3e-4 bar flags; had it been in its own sample
+    # the p90 index would shift to 3e-4 itself and it would not.
+    ohlc = [(1.1, 1.1005, 1.0995, 1.1)] * 51
+    sp = [0.0001] * 45 + [0.0005] * 5 + [0.0003]
+    assert run_detector(Displacement("M5"), make_bars(ohlc, spread=sp)).features["spread_flag"][50] == 1
