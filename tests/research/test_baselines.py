@@ -176,7 +176,7 @@ def test_random_entries_avoid_real_candidates_and_are_deterministic():
 def test_placebo_zones_keep_context_height_distances_and_s4_rule():
     bars, cands = make_world(7, n_days=60, n_cand=50)
     cfg = bl.BaselineConfig(horizon=24, k_draws=8, seed=3, w2_bars=24)
-    z = bl.placebo_zone_entries(cands, bars, cfg)
+    z = bl.placebo_zone_entries(cands, bars, cfg, session_features=None)
     assert 0 < z.height <= cands.height * 8
     real = {r["candidate_id"]: r for r in cands.iter_rows(named=True)}
     pos = {t: i for i, t in enumerate(bars["ts_close"].to_list())}
@@ -195,15 +195,15 @@ def test_placebo_zones_keep_context_height_distances_and_s4_rule():
             assert b["ask_l"] <= r["zone_top"] and mid >= r["zone_bottom"]
         else:
             assert b["bid_h"] >= r["zone_bottom"] and mid <= r["zone_top"]
-    again = bl.placebo_zone_entries(cands, bars, cfg)
-    assert z.equals(again) and not z.equals(bl.placebo_zone_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=8, seed=4)))
+    again = bl.placebo_zone_entries(cands, bars, cfg, session_features=None)
+    assert z.equals(again) and not z.equals(bl.placebo_zone_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=8, seed=4), session_features=None))
 
 
 # ---- planted edge / no edge ---------------------------------------------------------------------
 def run_world(tmp_path, seed, drift, *, k=40, name="t.jsonl", horizon=24, **kw):
     bars, cands = make_world(seed, n_days=90, n_cand=120, drift=drift, horizon=horizon, **kw)
     cfg = bl.BaselineConfig(horizon=horizon, k_draws=k, seed=1, n_boot=400, test_span=dt.timedelta(days=30))
-    return bl.run_baselines(cands, bars, None, cfg, FixedCosts(), log_path=tmp_path / name)
+    return bl.run_baselines(cands, bars, None, cfg, FixedCosts(), session_features=None, log_path=tmp_path / name)
 
 
 @pytest.fixture(scope="module")
@@ -255,7 +255,7 @@ def test_every_configuration_reaches_the_trial_log(tmp_path):
     log = tmp_path / "trials.jsonl"
     for horizon, k in ((24, 5), (12, 5), (24, 7)):
         cfg = bl.BaselineConfig(horizon=horizon, k_draws=k, n_boot=50, test_span=dt.timedelta(days=15))
-        bl.run_baselines(cands, bars, None, cfg, FixedCosts(), setup_params={"W1": 12}, log_path=log)
+        bl.run_baselines(cands, bars, None, cfg, FixedCosts(), session_features=None, setup_params={"W1": 12}, log_path=log)
     recs = trials.read_trials(log_path=log)
     assert trials.count_trials(log_path=log) == 9  # 3 configurations x 3 arms
     assert sorted({r["experiment"] for r in recs}) == ["p2_5/placebo_zone", "p2_5/random_entry", "p2_5/rule_only"]
@@ -290,3 +290,33 @@ def test_cli_parser_only_no_data_access():
     """The real-data entry point is parsed here, never executed."""
     a = bl.build_parser().parse_args(["--candidates", "c.parquet", "--horizon", "24", "--k-draws", "50"])
     assert (a.horizon, a.k_draws, a.w2, a.end) == (24, 50, 24, "2022-01-01")
+
+
+def test_placebo_zone_touches_wait_in_blackout_and_rollover():
+    bars, cands = make_world(7, n_days=60, n_cand=50)
+    cfg = bl.BaselineConfig(horizon=24, k_draws=8, seed=3)
+    n = bars.height
+    closes = bars["ts_close"]
+    rollover = (np.arange(n) % 3 == 0).astype(int)
+    blackout = (np.arange(n) % 5 == 1).astype(int)
+    feats = pl.DataFrame({"ts_close": closes, "sess_in_rollover": rollover, "sess_news_in_blackout": blackout})
+    pos = {t: i for i, t in enumerate(closes.to_list())}
+    free = bl.placebo_zone_entries(cands, bars, cfg, session_features=None)
+    gated = bl.placebo_zone_entries(cands, bars, cfg, session_features=feats)
+    ids = np.array([pos[t] for t in gated["known_at"].to_list()])
+    assert gated.height > 0 and not (rollover[ids] | blackout[ids]).any()
+    assert any((rollover | blackout)[pos[t]] for t in free["known_at"].to_list())  # ungated arm is not denied
+    only_news = bl.placebo_zone_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=8, seed=3, block_rollover=False),
+                                        session_features=feats)
+    ids = np.array([pos[t] for t in only_news["known_at"].to_list()])
+    assert not blackout[ids].any() and rollover[ids].any()
+    with pytest.raises(ValueError, match="cover every bar"):
+        bl.placebo_zone_entries(cands, bars, cfg, session_features=feats.head(10))
+
+
+def test_session_gate_features_come_from_the_sessions_detector():
+    bars, _ = make_world(7, n_days=3, n_cand=2)
+    mids = [((pl.col(f"bid_{k}") + pl.col(f"ask_{k}")) / 2).alias(f"mid_{k}") for k in "ohlc"]
+    f = bl.session_gate_features(bars.with_columns(mids), "M5")  # real bars carry mid_* columns
+    assert f.height == bars.height and set(f["sess_in_rollover"].unique()) == {0, 1}
+

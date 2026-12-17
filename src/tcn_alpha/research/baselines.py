@@ -13,7 +13,8 @@ entry timing (t+1 executable open), tie rules and R definition are identical acr
                 height, distance from price drawn from the real candidates' distance distribution
                 (same tf and direction); entry mirrors the S4 rule of labels/setups.py (executable-side
                 touch, close not through the far edge, allowed killzone, within W2 bars). SL/TP keep the
-                real pip distances from the entry reference. News/rollover gates are NOT mirrored.
+                real pip distances from the entry reference. Touches in a news blackout or rollover wait, as in the
+                real S4 (session features are an argument).
 
 Exclusions before any metric (counted, in this order): `warmup`, null t0/t1, `censored`,
 `entry_beyond_barrier`. Metrics are per trade in R net of spread, slippage and commission.
@@ -36,7 +37,8 @@ import polars as pl
 from tcn_alpha.backtest.broker import Order
 from tcn_alpha.backtest.engine import run_backtest
 from tcn_alpha.labels.barrier import label_candidates
-from tcn_alpha.smc.sessions import KILLZONES
+from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.sessions import KILLZONES, SessionFeatures
 from tcn_alpha.validation import cv, stats, trials
 
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
@@ -59,6 +61,8 @@ class BaselineConfig:
     pip: float = 1e-4
     test_span: dt.timedelta = dt.timedelta(days=90)  # per-fold window (walk_forward_folds)
     n_boot: int = 1000  # SPA bootstrap draws
+    block_news: bool = True  # placebo S4 gates, as SetupParams.block_news / block_rollover
+    block_rollover: bool = True
 
     def __post_init__(self) -> None:
         if self.horizon < 1 or self.k_draws < 1 or self.exclude_bars < 0 or self.w2_bars < 1:
@@ -331,7 +335,31 @@ def _first_tap(A: _Arr, s3: int, d: int, top: float, bot: float, allowed: np.nda
     return a + int(hit[0]) if hit.size else None
 
 
-def placebo_zone_entries(real: pl.DataFrame, bars, cfg: BaselineConfig) -> pl.DataFrame:
+def session_gate_features(bars: pl.DataFrame, tf: str, news_events: pl.DataFrame | None = None) -> pl.DataFrame:
+    """Session features (ts_close, sess_in_rollover, sess_news_in_blackout) from the same detector the setup
+    generator uses (`run_inputs`). Pure function of the bars and the optional news calendar."""
+    return run_detector(SessionFeatures(tf, news_events), bars).features
+
+
+def _blocked(A: _Arr, feats: pl.DataFrame | None, cfg: BaselineConfig) -> np.ndarray:
+    """Bars where the real S4 refuses a touch: news blackout / rollover (setups.py `gate`)."""
+    out = np.zeros(len(A.close_us), dtype=bool)
+    if feats is None:
+        return out
+    f = feats.sort("ts_close")
+    fu = f["ts_close"].dt.epoch("us").to_numpy()
+    pos = np.minimum(np.searchsorted(fu, A.close_us), len(fu) - 1)
+    if len(fu) == 0 or (fu[pos] != A.close_us).any():
+        raise ValueError("session features must cover every bar's ts_close")
+    if cfg.block_news and "sess_news_in_blackout" in f.columns:  # absent -> no blackout (as the generator)
+        out |= f["sess_news_in_blackout"].to_numpy()[pos] == 1
+    if cfg.block_rollover:
+        out |= f["sess_in_rollover"].to_numpy()[pos] == 1
+    return out
+
+
+def placebo_zone_entries(real: pl.DataFrame, bars, cfg: BaselineConfig, *,
+                         session_features: pl.DataFrame | Mapping[str, pl.DataFrame] | None) -> pl.DataFrame:
     """`cfg.k_draws` placebo-zone entries per real candidate (needs s3_at, zone_top, zone_bottom).
 
     Anchor and timing: the real candidate's own S3 bar, so the sweep / structure-shift context is shared.
@@ -341,7 +369,11 @@ def placebo_zone_entries(real: pl.DataFrame, bars, cfg: BaselineConfig) -> pl.Da
     placebo zone is [near - h, near] below price (long) or [near, near + h] above (short). The entry is the
     first S4-rule tap within `cfg.w2_bars` bars (see `_first_tap`) in an allowed killzone. Draws without a
     tap yield no placebo (the real candidate always had one, so placebo n is smaller; report it).
-    SL/TP keep the real pip distances from the placebo entry reference."""
+    SL/TP keep the real pip distances from the placebo entry reference.
+
+    `session_features` (one frame or {tf: frame}; see `session_gate_features`) gates touches in a news
+    blackout (`cfg.block_news`) or rollover (`cfg.block_rollover`): such a touch waits, as in the real S4.
+    Pass None explicitly to disable both gates (then the placebo arm gets entries the real arm is denied)."""
     check_candidates(real)
     missing = [c for c in ("s3_at", "zone_top", "zone_bottom") if c not in real.columns]
     if missing:
@@ -353,7 +385,10 @@ def placebo_zone_entries(real: pl.DataFrame, bars, cfg: BaselineConfig) -> pl.Da
     rows: list[dict] = []
     for tf in real["tf"].unique(maintain_order=True):
         A = _arrays(_bars_for(bars, tf))
-        n, allowed = len(A.close_us), np.isin(A.kz, list(allowed_names))
+        n = len(A.close_us)
+        feats = session_features if session_features is None or isinstance(session_features, pl.DataFrame) \
+            else session_features[tf]
+        allowed = np.isin(A.kz, list(allowed_names)) & ~_blocked(A, feats, cfg)
         sub = real.filter(pl.col("tf") == tf)
         s3 = np.searchsorted(A.close_us, sub["s3_at"].dt.epoch("us").to_numpy(), side="left")
         found = s3 < n
@@ -489,12 +524,14 @@ class BaselineResult:
 
 
 def run_baselines(candidates: pl.DataFrame, bars, s5: pl.DataFrame | None, cfg: BaselineConfig, costs=None, *,
+                  session_features: pl.DataFrame | Mapping[str, pl.DataFrame] | None,
                   setup_params: Mapping | None = None, log_path: Path | None = None, engine_check: bool = True,
                   tol_R: float = 1e-6, time_tol_R: float = 1e-6) -> BaselineResult:
     """Rule-only SMC vs matched random entries vs placebo zones, net of costs; logs one trial per arm.
 
     `candidates`: the P2.3 schema (zone_*, s3_at needed for the placebo-zone arm). `setup_params`: the
     generator's `SetupParams.as_dict()`, stored in every trial so setup variants stay distinguishable.
+    `session_features`: gate features for the placebo zones (required; None disables the gates).
     `log_path=None` appends to the project trial log (real runs); tests pass a temp path."""
     check_candidates(candidates)
     lab = label_set(candidates, bars, s5, cfg, costs)
@@ -502,7 +539,8 @@ def run_baselines(candidates: pl.DataFrame, bars, s5: pl.DataFrame | None, cfg: 
     cons = (check_label_engine(lab, bars, s5, cfg, costs, tol_R=tol_R, time_tol_R=time_tol_R)
             if engine_check else None)
     gens = {"random_entry": matched_random_entries(real.select(candidates.columns), bars, cfg, candidates),
-            "placebo_zone": placebo_zone_entries(real.select(candidates.columns), bars, cfg)}
+            "placebo_zone": placebo_zone_entries(real.select(candidates.columns), bars, cfg,
+                                           session_features=session_features)}
     plcs = {a: split_usable(label_set(g, bars, s5, cfg, costs))[0] if g.height else None for a, g in gens.items()}
     plcs = {a: p if p is not None else pl.DataFrame(schema={**lab.schema, "real_id": pl.String, "draw": pl.Int64})
             for a, p in plcs.items()}
@@ -638,8 +676,13 @@ def main(argv: list[str] | None = None) -> int:
         s5 = s5_tf if s5 is None else s5
     cfg = BaselineConfig(horizon=a.horizon, k_draws=a.k_draws, seed=a.seed, exclude_bars=a.exclude_bars,
                          w2_bars=a.w2, test_span=dt.timedelta(days=a.test_span_days))
+    from tcn_alpha.data import news
+
+    events = news.load_events()  # shipped schedule, same default as CostModel.from_data_root
+    gates = {tf: session_gate_features(b, tf, events) for tf, b in bars.items()}
     setup = json.loads(a.setup_params.read_text()) if a.setup_params else None
-    res = run_baselines(cands, bars, s5, cfg, CostModel.from_data_root(config.data_dir()), setup_params=setup,
+    res = run_baselines(cands, bars, s5, cfg, CostModel.from_data_root(config.data_dir()),
+                        session_features=gates, setup_params=setup,
                         log_path=a.log_path, engine_check=not a.no_engine, time_tol_R=a.time_tol_R)
     print(write_report(res, a.out))
     return 0

@@ -30,7 +30,8 @@ context-edge market).
 
 ## Known approximations
 
-- Placebo zones do not mirror the generator's news-blackout and rollover gates, only the killzone gate.
+- Placebo zones mirror the generator's killzone, news-blackout and rollover gates; the session features are
+  an argument (`session_gate_features`), so a run with `session_features=None` is not comparable.
 - A placebo zone that is never tapped yields no trade, so placebo n per draw is below real n; the per-draw
   distribution is over those subsets and the SPA pairs only candidates with a placebo.
 - The engine fills a time exit at the next bar open, the label at the bar close; they differ by the
