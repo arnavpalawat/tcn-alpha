@@ -49,7 +49,7 @@ def make_market(seed=0, *, days=420, bpd=24, stride=5, horizon=12, k=5, beta=0.0
     t = ts.to_numpy()
     cand = pl.DataFrame({
         "candidate_id": [f"k{i}" for i in range(b.size)], "known_at": ts.gather(b), "tf": "H1", "direction": d.astype(np.int8),
-        "label": np.where(win, 1, -1), "ret_R": np.where(win, 2.0, -1.0) + 0.05 * rng.standard_normal(b.size),
+        "label": np.where(win, 1, -1), "ret_R": np.where(win, 1.0, -1.0) + 0.05 * rng.standard_normal(b.size),
         "t0": ts.gather(b + 1), "t1": ts.gather(b + 1 + horizon), "censored": False,
     })
     return bars, feats, cand
@@ -166,3 +166,79 @@ def test_standardizer_handles_nan_and_constant_columns():
     X = np.array([[1.0, 5.0, np.nan], [3.0, 5.0, 2.0], [5.0, 5.0, 4.0]])
     Z = pm.Standardizer(X)(X)
     assert np.isfinite(Z).all() and Z[:, 1].tolist() == [0, 0, 0] and Z[0, 2] == 0 and Z[:, 0].mean() == pytest.approx(0)
+
+
+# ----------------------------------------------------------------------------- walk-forward premise test
+
+from tcn_alpha.validation import cv, trials  # noqa: E402
+
+CFG = pm.PremiseConfig(n_placebo=10, n_boot=500, min_train=100, heads=("logit", "ridge"))
+
+
+@pytest.fixture(scope="module")
+def planted(tmp_path_factory):
+    bars, f, c = make_market(seed=0, beta=0.5)
+    log = tmp_path_factory.mktemp("planted") / "trials.jsonl"
+    return pm.run_premise_test(c, f, bars, config=CFG, log_path=log), log, (bars, f, c)
+
+
+def test_planted_signal_concepts_beat_placebo_with_ci_excluding_zero(planted):
+    res, _, _ = planted
+    comp = res["comparisons"]["logit"]
+    for m in ("logloss", "auc", "exp_R"):
+        assert comp["concepts_vs_placebo"][m]["lo"] > 0, m
+    assert comp["concepts_vs_placebo"]["p_rank"] <= 1 / 11 + 1e-9  # best of 1 + 10 draws
+    assert comp["concepts_vs_context"]["logloss"]["lo"] > 0  # incremental over context-only
+    assert res["comparisons"]["ridge"]["concepts_vs_placebo"]["mse"]["lo"] > 0
+    v = res["variants"]
+    assert v["logit/concepts"]["mean"]["logloss"] < v["logit/placebo"]["mean"]["logloss"]
+    assert v["logit/concepts"]["mean"]["exp_R"] > 0.1 > v["logit/placebo"]["mean"]["exp_R"]  # selected trades pay OOS only with real concepts
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_no_signal_gives_no_significant_difference(seed, tmp_path):
+    bars, f, c = make_market(seed=seed, beta=0.0)
+    res = pm.run_premise_test(c, f, bars, config=CFG, log_path=tmp_path / "t.jsonl")
+    for h, m in (("logit", "logloss"), ("ridge", "mse")):
+        ci = res["comparisons"][h]["concepts_vs_placebo"][m]
+        assert ci["lo"] < 0 < ci["hi"], (h, ci)
+    assert res["comparisons"]["logit"]["concepts_vs_placebo"]["p_rank"] > 0.1
+
+
+def test_folds_are_purged_and_embargo_inputs_validated(planted):
+    res, _, (bars, f, c) = planted
+    ev = pm._clean_candidates(c)
+    folds = list(cv.walk_forward_folds(ev.select("t0", "t1"), test_span=CFG.test_span, embargo=CFG.embargo, min_train=CFG.min_train))
+    assert [x["n_train"] for x in res["folds"]] == [len(x.train) for x in folds] and len(folds) >= 10
+    t0, t1 = ev["t0"].to_list(), ev["t1"].to_list()
+    for fo in folds:
+        assert max(t1[i] for i in fo.train) < fo.test_start  # no training label reaches into the test window
+        assert min(t0[i] for i in fo.test) >= fo.test_start
+    # the walk-forward trap: with horizon > stride neighbouring labels overlap, so purging removed the last training rows
+    assert all(len(fo.train) < min(fo.test) for fo in folds)
+
+
+def test_censored_and_unlabelled_rows_are_dropped():
+    _, _, c = make_market(seed=0)
+    c2 = c.with_columns(censored=pl.Series([i % 10 == 0 for i in range(c.height)]), ret_R=pl.when(pl.int_range(pl.len()) % 7 == 0).then(None).otherwise(pl.col("ret_R")))
+    out = pm._clean_candidates(c2)
+    assert out.height < c.height and out["ret_R"].null_count() == 0 and not out["censored"].any()
+
+
+def test_deterministic_and_every_variant_is_logged(planted, tmp_path):
+    res, log, (bars, f, c) = planted
+    again = pm.run_premise_test(c, f, bars, config=CFG, log_path=tmp_path / "again.jsonl")
+    assert again == res  # same seed, same everything
+    recs = trials.read_trials(log_path=log)
+    assert {f'{r["params"]["head"]}/{r["params"]["variant"]}' for r in recs} == set(res["variants"])  # one trial per variant x head
+    assert len(recs) == len(res["variants"]) and {r["experiment"] for r in recs} == {"premise_test"}
+    assert trials.count_trials("premise_test", log_path=log) == len(res["variants"])
+    assert all(r["folds"] == [x["index"] for x in res["folds"]] for r in recs)
+    diff = pm.run_premise_test(c, f, bars, config=pm.PremiseConfig(**{**CFG.__dict__, "seed": 5}), log_path=tmp_path / "s5.jsonl")
+    assert diff["variants"]["logit/placebo"] != res["variants"]["logit/placebo"]  # the placebo draw depends on the seed
+
+
+def test_log_path_is_required_so_the_real_trial_log_is_never_implicit():
+    bars, f, c = make_market(seed=0)
+    with pytest.raises(TypeError):
+        pm.run_premise_test(c, f, bars)  # type: ignore[call-arg]

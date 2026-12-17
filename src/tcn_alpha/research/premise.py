@@ -29,11 +29,17 @@ Placebo (the null) — `placebo_table`
 
 from __future__ import annotations
 
+import datetime as dt
+import warnings
 from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
+
+from tcn_alpha.validation import cv, trials
 
 TS = "ts_close"
 NY = ZoneInfo("America/New_York")
@@ -173,6 +179,13 @@ def auc(y: np.ndarray, s: np.ndarray) -> float:
     return float((ranks[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
 
+def _nanmean(a, axis=None):
+    """nanmean that is silent (and NaN) on all-NaN slices."""
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmean(a, axis=axis)
+
+
 def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 0.5 * (1 + np.tanh(0.5 * z))
 
@@ -195,6 +208,11 @@ class Standardizer:
 def fit_logistic(Z: np.ndarray, y: np.ndarray, w: np.ndarray | None = None, l2: float = 20.0, iters: int = 60) -> np.ndarray:
     """Weighted L2 logistic regression by Newton steps; returns [intercept, coefs]. Weights are rescaled to mean 1,
     the intercept is unpenalised; the penalty is 0.5 * l2 * ||coef||^2 on the weighted-sum loss."""
+    with np.errstate(all="ignore"):  # spurious matmul FP warnings (Accelerate); finiteness is checked by the caller
+        return _fit_logistic(Z, y, w, l2, iters)
+
+
+def _fit_logistic(Z, y, w, l2, iters):
     n, k = Z.shape
     w = np.ones(n) if w is None else np.asarray(w, float) * (n / np.sum(w))
     A = np.c_[np.ones(n), Z]
@@ -217,15 +235,206 @@ def fit_ridge(Z: np.ndarray, y: np.ndarray, w: np.ndarray | None = None, l2: flo
     n, k = Z.shape
     w = np.ones(n) if w is None else np.asarray(w, float) * (n / np.sum(w))
     A = np.c_[np.ones(n), Z]
+    with np.errstate(all="ignore"):
+        return _ridge_solve(A, y, w, k, l2)
+
+
+def _ridge_solve(A, y, w, k, l2):
     H = (A * w[:, None]).T @ A + np.diag(np.r_[0.0, np.full(k, l2)])
     return np.linalg.solve(H + 1e-9 * np.eye(k + 1), (A * w[:, None]).T @ y)
 
 
 def predict_linear(beta: np.ndarray, Z: np.ndarray) -> np.ndarray:
-    return beta[0] + Z @ beta[1:]
+    with np.errstate(all="ignore"):
+        return beta[0] + Z @ beta[1:]
 
 
 def calibrate_expected_r(p_train: np.ndarray, r_train: np.ndarray, w: np.ndarray | None = None) -> tuple[float, float]:
     """(a, b) of the weighted OLS ret_R ~ a + b * p on TRAIN predictions: maps a win probability to an expected R."""
     beta = fit_ridge(p_train[:, None], r_train, w, l2=0.0)
     return float(beta[0]), float(beta[1])
+
+
+# ----------------------------------------------------------------------------- walk-forward premise test
+
+METRICS = ("logloss", "auc", "exp_R", "n_sel", "mse")
+LOWER_BETTER = {"logloss", "mse"}
+PRIMARY = {"logit": "logloss", "ridge": "mse"}
+
+
+@dataclass(frozen=True)
+class PremiseConfig:
+    """All knobs; `params()` is the FULL dict written to the trial log."""
+
+    test_span: dt.timedelta = dt.timedelta(days=21)
+    embargo: dt.timedelta = dt.timedelta(days=1)  # only bites with include_future=True (cv.py); pure walk-forward purges only
+    min_train: int = 200
+    include_future: bool = False
+    l2: float = 20.0
+    heads: tuple[str, ...] = ("logit",)  # "logit" on label==+1, "ridge" on ret_R
+    n_placebo: int = 20
+    placebo_method: str = "circular_shift"
+    placebo_period: int | None = None  # None: median bars per UTC day
+    interact_direction: bool = True  # head sees [X, direction * X, direction]; no guessing which concepts are signed
+    atr_n: int = 14
+    pct_window: int = 2000
+    n_boot: int = 2000
+    alpha: float = 0.05
+    seed: int = 0
+
+    def params(self) -> dict:
+        d = asdict(self)
+        d["test_span"], d["embargo"] = self.test_span.total_seconds(), self.embargo.total_seconds()
+        d["heads"] = list(self.heads)
+        return d
+
+
+def _num(x):
+    x = float(x)
+    return x if np.isfinite(x) else None
+
+
+def _clean_candidates(candidates: pl.DataFrame) -> pl.DataFrame:
+    need = ["known_at", "direction", "label", "ret_R", "t0", "t1"]
+    c = candidates.filter(~pl.col("censored")) if "censored" in candidates.columns else candidates
+    return c.drop_nulls(need).sort("known_at", maintain_order=True)
+
+
+def _hard_cols(mat: np.ndarray, cols: Sequence[str]) -> list[str]:
+    """Concepts that are flags/states (<= 3 distinct finite values): the 'hard' bottleneck. Label-free."""
+    return [c for j, c in enumerate(cols) if len(np.unique(mat[np.isfinite(mat[:, j]), j])) <= 3]
+
+
+def _design(Xc: np.ndarray | None, ctx: np.ndarray, d: np.ndarray, interact: bool) -> np.ndarray:
+    parts = [ctx, d[:, None]]
+    if Xc is not None:
+        parts += [Xc, Xc * d[:, None]] if interact else [Xc]
+    return np.hstack(parts)
+
+
+def _fold_weights(events: pl.DataFrame, folds: list[cv.Fold], grid: list[dt.datetime]) -> list[np.ndarray]:
+    t0, t1 = events["t0"].to_list(), events["t1"].to_list()
+    out = []
+    for f in folds:  # uniqueness among TRAIN labels only (AFML 4.4): overlap with test labels is purged anyway
+        u = cv.average_uniqueness([t0[i] for i in f.train], [t1[i] for i in f.train], grid)
+        out.append(np.asarray(u))
+    return out
+
+
+def _cv_variant(X: np.ndarray, y: np.ndarray, r: np.ndarray, folds: list[cv.Fold], weights: list[np.ndarray], head: str,
+                l2: float) -> tuple[dict[str, np.ndarray], list[float]]:
+    out = {m: np.full(len(folds), np.nan) for m in METRICS}
+    sel_r: list[float] = []
+    for k, f in enumerate(folds):
+        tr, te, w = np.asarray(f.train), np.asarray(f.test), weights[k]
+        st = Standardizer(X[tr])
+        Ztr, Zte = st(X[tr]), st(X[te])
+        if head == "logit":
+            beta = fit_logistic(Ztr, y[tr], w, l2)
+            ptr, pte = (_sigmoid(predict_linear(beta, Z)) for Z in (Ztr, Zte))
+            a, b = calibrate_expected_r(ptr, r[tr], w)
+            er = a + b * pte
+            out["logloss"][k], out["auc"][k] = log_loss(y[te], pte), auc(y[te], pte)
+        elif head == "ridge":
+            er = predict_linear(fit_ridge(Ztr, r[tr], w, l2), Zte)
+            out["mse"][k], out["auc"][k] = float(np.mean((r[te] - er) ** 2)), auc(y[te], er)
+        else:
+            raise ValueError(f"unknown head {head!r}")
+        if not (np.isfinite(er).all() and np.isfinite(Zte).all()):
+            raise FloatingPointError(f"non-finite out-of-sample prediction in fold {f.index} ({head})")
+        sel = er > 0  # the trades a calibrated expected-R rule would take
+        out["n_sel"][k] = sel.sum()
+        if sel.any():
+            out["exp_R"][k] = float(r[te][sel].mean())
+            sel_r += r[te][sel].tolist()
+    return out, sel_r
+
+
+def paired_bootstrap(delta: np.ndarray, rng: np.random.Generator, n_boot: int, alpha: float) -> dict:
+    """Mean of per-fold paired differences (positive = first arm better) with a percentile CI from resampling FOLDS."""
+    d = delta[np.isfinite(delta)]
+    if d.size < 2:
+        return {"delta": float(d.mean()) if d.size else None, "lo": None, "hi": None, "n_folds": int(d.size)}
+    means = d[rng.integers(0, d.size, (n_boot, d.size))].mean(axis=1)
+    lo, hi = np.quantile(means, [alpha / 2, 1 - alpha / 2])
+    return {"delta": float(d.mean()), "lo": float(lo), "hi": float(hi), "n_folds": int(d.size)}
+
+
+def _oriented(metric: str, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Per-fold advantage of arm a over arm b, positive = a better."""
+    return (b - a) if metric in LOWER_BETTER else (a - b)
+
+
+def run_premise_test(candidates: pl.DataFrame, features: pl.DataFrame, bars: pl.DataFrame, *, log_path: Path,
+                     config: PremiseConfig | None = None, concept_cols: Sequence[str] | None = None,
+                     experiment: str = "premise_test") -> dict:
+    """Concepts+context vs placebo+context vs context-only (and hard-concepts+context) under purged walk-forward CV.
+
+    `candidates`: labelled candidates (P2.3 schema + P2.4 labels: known_at, direction, label, ret_R, t0, t1, censored).
+    `features`: suite per-bar features (ts_close + columns); `bars`: bars of the same series (context features).
+    `log_path` is REQUIRED (no implicit real trial log); every variant x head is logged with `trials.log_trial`.
+    Returns a JSON-safe dict (see `premise_verdict` for the Gate-2 summary).
+    """
+    cfg = config or PremiseConfig()
+    ev = _clean_candidates(candidates)
+    cols = list(concept_cols or default_concept_cols(features))
+    ts, mat = feature_matrix(features, cols)
+    period = cfg.placebo_period or bars_per_day(features)
+    idx = asof_index(ev["known_at"], ts)
+    d = ev["direction"].to_numpy().astype(float)
+    y = (ev["label"].to_numpy() == 1).astype(float)
+    r = ev["ret_R"].to_numpy().astype(float)
+    ctx = context_matrix(bars, ev["known_at"], atr_n=cfg.atr_n, pct_window=cfg.pct_window)
+    hard = _hard_cols(mat, cols)
+    hj = [cols.index(c) for c in hard]
+
+    X = {"concepts": _design(gather(mat, idx), ctx, d, cfg.interact_direction), "context": _design(None, ctx, d, False)}
+    if hard:
+        X["concepts_hard"] = _design(gather(mat[:, hj], idx), ctx, d, cfg.interact_direction)
+    rng = np.random.default_rng(cfg.seed)
+    draws = [_design(gather(placebo_table(mat, rng, method=cfg.placebo_method, period=period), idx), ctx, d,
+                     cfg.interact_direction) for _ in range(cfg.n_placebo)]
+
+    folds = list(cv.walk_forward_folds(ev.select("t0", "t1"), test_span=cfg.test_span, embargo=cfg.embargo,
+                                       min_train=cfg.min_train, include_future=cfg.include_future))
+    if len(folds) < 2:
+        raise ValueError(f"only {len(folds)} usable fold(s); need >= 2 for a paired comparison")
+    grid = sorted(set(ev["t0"].to_list()) | set(ev["t1"].to_list()))
+    weights = _fold_weights(ev, folds, grid)
+
+    res: dict = {
+        "n_candidates": ev.height, "base_rate": float(y.mean()), "config": cfg.params(), "concept_cols": cols, "hard_cols": hard,
+        "folds": [{"index": f.index, "test_start": f.test_start.isoformat(), "test_end": f.test_end.isoformat(),
+                   "n_train": len(f.train), "n_test": len(f.test)} for f in folds],
+        "variants": {}, "placebo_draws": {}, "comparisons": {},
+    }
+    brng = np.random.default_rng(cfg.seed + 1)
+    for head in cfg.heads:
+        pm_ = PRIMARY[head]
+        runs = {name: _cv_variant(x, y, r, folds, weights, head, cfg.l2) for name, x in X.items()}
+        pruns = [_cv_variant(x, y, r, folds, weights, head, cfg.l2) for x in draws]
+        runs["placebo"] = ({m: _nanmean([p[0][m] for p in pruns], axis=0) for m in METRICS}, pruns[0][1])
+        res["placebo_draws"][head] = {m: [_num(_nanmean(p[0][m])) for p in pruns] for m in METRICS}
+        for name, (met, sel_r) in runs.items():
+            nfeat = (draws[0] if name == "placebo" else X[name]).shape[1]
+            means = {m: _num(_nanmean(v)) for m, v in met.items()}
+            res["variants"][f"{head}/{name}"] = {"per_fold": {m: [_num(x) for x in v] for m, v in met.items()}, "mean": means,
+                                                  "n_features": nfeat}
+            trials.log_trial(experiment, {**cfg.params(), "head": head, "variant": name, "n_features": nfeat,
+                                          "n_candidates": ev.height, "hard_cols": len(hard), "placebo_draws_averaged": name == "placebo"},
+                             folds=[f.index for f in folds], returns=sel_r, metrics={k: v for k, v in means.items() if v is not None},
+                             log_path=log_path)
+        comp: dict = {}
+        for label, a, b in (("concepts_vs_placebo", "concepts", "placebo"), ("concepts_vs_context", "concepts", "context"),
+                            ("hard_vs_soft_concepts", "concepts_hard", "concepts")):
+            if a not in runs or b not in runs:
+                continue
+            comp[label] = {m: paired_bootstrap(_oriented(m, runs[a][0][m], runs[b][0][m]), brng, cfg.n_boot, cfg.alpha)
+                           for m in (pm_, "auc", "exp_R")}
+        # permutation-style rank test: where does the real concept statistic sit among K placebo draws?
+        stat = _nanmean(runs["concepts"][0][pm_])
+        pstats = np.array([_nanmean(p[0][pm_]) for p in pruns])
+        worse_or_equal = (pstats <= stat) if pm_ in LOWER_BETTER else (pstats >= stat)
+        comp["concepts_vs_placebo"]["p_rank"] = float((1 + worse_or_equal.sum()) / (len(pstats) + 1))
+        res["comparisons"][head] = comp
+    return res
