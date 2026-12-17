@@ -149,3 +149,83 @@ def bars_per_day(features: pl.DataFrame) -> int:
     """Median number of bars per UTC day (the natural `period` for placebo_table)."""
     days = features[TS].cast(_US).dt.truncate("1d")
     return max(1, int(features.group_by(days.alias("d")).len()["len"].median()))
+
+
+# ----------------------------------------------------------------------------- heads and metrics (numpy only)
+
+def log_loss(y: np.ndarray, p: np.ndarray, eps: float = 1e-12) -> float:
+    p = np.clip(p, eps, 1 - eps)
+    return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
+
+
+def auc(y: np.ndarray, s: np.ndarray) -> float:
+    """Rank AUC with average ranks for ties (Mann-Whitney U); NaN if a class is missing."""
+    y = np.asarray(y).astype(bool)
+    n1, n0 = int(y.sum()), int((~y).sum())
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    order = np.argsort(s, kind="mergesort")
+    ss = np.asarray(s)[order]
+    ranks = np.empty(len(s))
+    starts = np.r_[0, np.flatnonzero(np.diff(ss)) + 1, len(ss)]
+    for a, b in zip(starts[:-1], starts[1:]):
+        ranks[order[a:b]] = (a + b + 1) / 2.0  # 1-based average rank of the tie block
+    return float((ranks[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def _sigmoid(z: np.ndarray) -> np.ndarray:
+    return 0.5 * (1 + np.tanh(0.5 * z))
+
+
+class Standardizer:
+    """Train-fold mean/std; NaN -> 0 (the train mean) after scaling; constant columns become 0."""
+
+    def __init__(self, X: np.ndarray) -> None:
+        with np.errstate(all="ignore"):
+            self.mu = np.nanmean(X, axis=0)
+            sd = np.nanstd(X, axis=0)
+        self.mu = np.where(np.isfinite(self.mu), self.mu, 0.0)
+        self.sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, np.inf)
+
+    def __call__(self, X: np.ndarray) -> np.ndarray:
+        Z = (X - self.mu) / self.sd
+        return np.where(np.isfinite(Z), Z, 0.0)
+
+
+def fit_logistic(Z: np.ndarray, y: np.ndarray, w: np.ndarray | None = None, l2: float = 20.0, iters: int = 60) -> np.ndarray:
+    """Weighted L2 logistic regression by Newton steps; returns [intercept, coefs]. Weights are rescaled to mean 1,
+    the intercept is unpenalised; the penalty is 0.5 * l2 * ||coef||^2 on the weighted-sum loss."""
+    n, k = Z.shape
+    w = np.ones(n) if w is None else np.asarray(w, float) * (n / np.sum(w))
+    A = np.c_[np.ones(n), Z]
+    pen = np.r_[0.0, np.full(k, l2)]
+    beta = np.zeros(k + 1)
+    beta[0] = np.log((np.sum(w * y) + 0.5) / (np.sum(w * (1 - y)) + 0.5))
+    for _ in range(iters):
+        p = _sigmoid(A @ beta)
+        g = A.T @ (w * (p - y)) + pen * beta
+        H = (A * (w * p * (1 - p))[:, None]).T @ A + np.diag(pen) + 1e-9 * np.eye(k + 1)
+        step = np.linalg.solve(H, g)
+        beta -= step
+        if np.max(np.abs(step)) < 1e-8:
+            break
+    return beta
+
+
+def fit_ridge(Z: np.ndarray, y: np.ndarray, w: np.ndarray | None = None, l2: float = 20.0) -> np.ndarray:
+    """Weighted ridge regression on `y` (e.g. ret_R); returns [intercept, coefs]; intercept unpenalised."""
+    n, k = Z.shape
+    w = np.ones(n) if w is None else np.asarray(w, float) * (n / np.sum(w))
+    A = np.c_[np.ones(n), Z]
+    H = (A * w[:, None]).T @ A + np.diag(np.r_[0.0, np.full(k, l2)])
+    return np.linalg.solve(H + 1e-9 * np.eye(k + 1), (A * w[:, None]).T @ y)
+
+
+def predict_linear(beta: np.ndarray, Z: np.ndarray) -> np.ndarray:
+    return beta[0] + Z @ beta[1:]
+
+
+def calibrate_expected_r(p_train: np.ndarray, r_train: np.ndarray, w: np.ndarray | None = None) -> tuple[float, float]:
+    """(a, b) of the weighted OLS ret_R ~ a + b * p on TRAIN predictions: maps a win probability to an expected R."""
+    beta = fit_ridge(p_train[:, None], r_train, w, l2=0.0)
+    return float(beta[0]), float(beta[1])

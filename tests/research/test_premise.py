@@ -123,3 +123,46 @@ def test_placebo_is_deterministic_for_a_seed_and_differs_across_seeds():
     a, b, c = (pm.placebo_table(mat, np.random.default_rng(s), period=24) for s in (1, 1, 2))
     assert np.array_equal(a, b) and not np.array_equal(a, c)
     assert pm.bars_per_day(f) == 24
+
+
+# ----------------------------------------------------------------------------- heads
+
+
+def test_auc_known_values_and_ties():
+    assert pm.auc(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.3, 0.4])) == 1.0
+    assert pm.auc(np.array([0, 1, 0, 1]), np.array([0.5, 0.5, 0.5, 0.5])) == 0.5
+    assert pm.auc(np.array([1, 0, 1, 0]), np.array([0.2, 0.3, 0.4, 0.1])) == pytest.approx(0.75)
+    assert np.isnan(pm.auc(np.ones(3), np.arange(3.0)))
+
+
+def test_log_loss_matches_closed_form():
+    assert pm.log_loss(np.array([1, 0]), np.array([0.8, 0.3])) == pytest.approx(-(np.log(0.8) + np.log(0.7)) / 2)
+
+
+def test_logistic_recovers_planted_coefficients_and_weights_matter():
+    rng = np.random.default_rng(0)
+    Z = rng.standard_normal((20000, 3))
+    p = pm._sigmoid(0.3 + Z @ np.array([1.5, 0.0, -1.0]))
+    y = (rng.random(20000) < p).astype(float)
+    b = pm.fit_logistic(Z, y, l2=1e-3)
+    assert b == pytest.approx([0.3, 1.5, 0.0, -1.0], abs=0.08)
+    w = np.where(Z[:, 0] > 0, 1.0, 1e-6)  # nearly ignore half of the data: still fits, differently shrunk
+    assert pm.fit_logistic(Z, y, w, l2=1e-3)[1] == pytest.approx(1.5, abs=0.2)
+    assert 0 < pm.fit_logistic(Z, y, l2=1e5)[1] < 0.5 * b[1]  # heavy penalty shrinks
+
+
+def test_ridge_and_calibration_recover_linear_relation():
+    rng = np.random.default_rng(1)
+    p = rng.random(5000)
+    r = -0.4 + 1.2 * p + 0.1 * rng.standard_normal(5000)
+    a, b = pm.calibrate_expected_r(p, r)
+    assert (a, b) == pytest.approx((-0.4, 1.2), abs=0.02)
+    Z = rng.standard_normal((5000, 2))
+    beta = pm.fit_ridge(Z, 1.0 + Z[:, 0] * 2, l2=1e-3)
+    assert beta == pytest.approx([1.0, 2.0, 0.0], abs=0.01)
+
+
+def test_standardizer_handles_nan_and_constant_columns():
+    X = np.array([[1.0, 5.0, np.nan], [3.0, 5.0, 2.0], [5.0, 5.0, 4.0]])
+    Z = pm.Standardizer(X)(X)
+    assert np.isfinite(Z).all() and Z[:, 1].tolist() == [0, 0, 0] and Z[0, 2] == 0 and Z[:, 0].mean() == pytest.approx(0)
