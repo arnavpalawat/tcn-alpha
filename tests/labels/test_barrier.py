@@ -162,8 +162,9 @@ def test_censored_when_data_ends():
 
 def _split():
     return splits.SplitConfig(
-        dev_start=dt.datetime(2019, 1, 1, tzinfo=UTC), dev_end=dt.datetime(2020, 1, 3, tzinfo=UTC),
-        val_start=dt.datetime(2020, 1, 3, tzinfo=UTC), val_end=T0 + 4 * M5, sealed_start=T0 + 4 * M5,
+        # development covers every pre-sealed bar, so purpose="development" is in range under the strict guard
+        dev_start=dt.datetime(2019, 1, 1, tzinfo=UTC), dev_end=T0 + 4 * M5 - dt.timedelta(microseconds=1),
+        val_start=T0 + 4 * M5 - dt.timedelta(microseconds=1), val_end=T0 + 4 * M5, sealed_start=T0 + 4 * M5,
     )
 
 
@@ -175,7 +176,7 @@ def test_censored_when_next_bar_is_sealed(tmp_path):
     r = one(run(cand(known_bar=2), bars, horizon=2, split=sp))  # entry bar itself would be sealed
     assert r["censored"] and r["exit_reason"] == "censored_sealed" and r["t0"] is None
     tok = splits.unseal("test", sp, ledger=tmp_path / "ledger.jsonl")
-    r = one(run(cand(), bars, horizon=6, split=sp, token=tok))
+    r = one(run(cand(), bars, horizon=6, split=sp, token=tok, purpose="holdout"))  # a token only opens the holdout purpose
     assert r["censored"] is False and r["exit_reason"] == "time" and r["t1"] >= sp.sealed_start
 
 
