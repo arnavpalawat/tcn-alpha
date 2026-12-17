@@ -111,3 +111,27 @@ def test_load_bars_filters_and_defaults_exclude_sealed(tmp_path):
 def test_load_bars_missing_files_gives_empty(tmp_path):
     out = load_bars("EUR_USD", "H1", u(2001, 1, 1), u(2002, 1, 1), "development", split=S, root=tmp_path)
     assert out.height == 0
+
+
+def test_split_matches_user_decision_d_cd2c():
+    assert (splits.SPLIT.dev_start.year, splits.SPLIT.val_start, splits.SPLIT.sealed_start) == (
+        2010,
+        u(2022, 1, 1),
+        u(2024, 1, 1),
+    )
+    assert splits.SPLIT.dev_end == u(2022, 1, 1) and splits.SPLIT.val_end == u(2024, 1, 1)
+
+
+def test_holdout_can_be_unsealed_only_once_per_ledger(tmp_path):
+    ledger = tmp_path / "unseal_ledger.jsonl"
+    unseal("final holdout test", S, ledger=ledger)
+    with pytest.raises(HoldoutViolation, match="only once"):
+        unseal("second look", S, ledger=ledger)
+    assert len(ledger.read_text().splitlines()) == 1
+
+
+def test_real_split_unseal_defaults_to_persistent_ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(splits, "default_ledger_path", lambda: tmp_path / "l.jsonl")
+    unseal("go/no-go", splits.SPLIT)
+    with pytest.raises(HoldoutViolation):
+        unseal("again", splits.SPLIT)

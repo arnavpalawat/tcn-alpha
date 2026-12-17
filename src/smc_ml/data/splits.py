@@ -19,6 +19,7 @@ Usage contract for loaders
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,13 +72,14 @@ class SplitConfig:
         return self.sealed_end is None or start < self.sealed_end
 
 
-# PENDING Q2 (user decision): proposed split years, not yet approved.
+# Q2 decided by the user (brain d-cd2c, 2026-12-17): development 2010-2021 (purged WF-CV),
+# validation 2022-2023, SEALED holdout 2024-2026, opened exactly once after Gate 4.
 SPLIT = SplitConfig(
     dev_start=_utc(2010, 1, 1),
-    dev_end=_utc(2021, 1, 1),  # dev 2010-01-01 -> 2020-12-31
-    val_start=_utc(2021, 1, 1),
-    val_end=_utc(2023, 1, 1),  # validation 2021-01-01 -> 2022-12-31
-    sealed_start=_utc(2023, 1, 1),  # sealed 2023-01-01 ->
+    dev_end=_utc(2022, 1, 1),  # development 2010-01-01 -> 2021-12-31
+    val_start=_utc(2022, 1, 1),
+    val_end=_utc(2024, 1, 1),  # validation 2022-01-01 -> 2023-12-31
+    sealed_start=_utc(2024, 1, 1),  # sealed 2024-01-01 -> (open-ended)
 )
 
 
@@ -91,11 +93,36 @@ class UnsealToken:
 UNSEAL_LOG: list[UnsealToken] = []
 
 
-def unseal(reason: str, split: SplitConfig = SPLIT) -> UnsealToken:
-    """Issue a logged token that permits reading sealed dates. Requires a written reason."""
+def default_ledger_path() -> Path:
+    return Path(config.data_dir()) / "holdout" / "unseal_ledger.jsonl"
+
+
+def unseal(reason: str, split: SplitConfig = SPLIT, *, ledger: Path | None = None) -> UnsealToken:
+    """Issue a logged token that permits reading sealed dates. Requires a written reason.
+
+    The holdout may be opened exactly once (d-cd2c). For the real `SPLIT` every unseal is
+    recorded in a persistent ledger (data_dir()/holdout/unseal_ledger.jsonl), and a second
+    unseal of the same split raises HoldoutViolation. Other (test/synthetic) configs only use
+    the ledger when one is passed explicitly.
+    """
     if not reason or not reason.strip():
         raise ValueError("unseal requires a reason")
+    if ledger is None and split == SPLIT:
+        ledger = default_ledger_path()
+    key = repr(split)
+    if ledger is not None:
+        ledger = Path(ledger)
+        if ledger.exists():
+            for line in ledger.read_text().splitlines():
+                if line.strip() and json.loads(line).get("split") == key:
+                    raise HoldoutViolation(
+                        f"sealed holdout already opened for this split ({line.strip()}); it may be opened only once"
+                    )
     tok = UnsealToken(reason.strip(), dt.datetime.now(UTC), split)
+    if ledger is not None:
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with open(ledger, "a") as f:
+            f.write(json.dumps({"split": key, "reason": tok.reason, "issued_at": tok.issued_at.isoformat()}) + "\n")
     UNSEAL_LOG.append(tok)
     log.warning("SEALED HOLDOUT UNSEALED: %s (at %s)", tok.reason, tok.issued_at.isoformat())
     return tok
