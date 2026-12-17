@@ -1,0 +1,89 @@
+import datetime as dt
+import random
+
+import polars as pl
+import pytest
+
+from smc_ml.data import bars, candles
+
+UTC = dt.timezone.utc
+
+
+def s5(times, price=1.1, spread=0.0001):
+    """S5 candles at given UTC datetimes; bid OHLC = p, p+.001, p-.001, p+.0005."""
+    rows = []
+    for i, t in enumerate(times):
+        p = price + i * 0.0001
+        b = (p, p + 0.001, p - 0.001, p + 0.0005)
+        rows.append({"ts": t, **{f"bid_{k}": v for k, v in zip("ohlc", b)},
+                     **{f"ask_{k}": v + spread for k, v in zip("ohlc", b)}, "volume": 2})
+    df = pl.DataFrame(rows).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+    return candles.with_flags(df)
+
+
+def u(*a):
+    return dt.datetime(*a, tzinfo=UTC)
+
+
+def closes(df, tf):
+    return bars.make_bars(df, tf)["ts_close"].to_list()
+
+
+def test_m1_aggregation_and_close_label():
+    df = s5([u(2010, 1, 4, 10, 0, 0), u(2010, 1, 4, 10, 0, 55), u(2010, 1, 4, 10, 1, 0)])
+    b = bars.make_bars(df, "M1")
+    assert b["ts_close"].to_list() == [u(2010, 1, 4, 10, 1), u(2010, 1, 4, 10, 2)]
+    first = b.row(0, named=True)
+    assert first["bid_o"] == pytest.approx(1.1) and first["bid_c"] == pytest.approx(1.1006)
+    assert first["bid_h"] == pytest.approx(1.1011) and first["bid_l"] == pytest.approx(1.099)
+    assert first["n_s5"] == 2 and first["volume"] == 4
+    assert first["spread_mean"] == pytest.approx(0.0001)
+    assert first["mid_o"] == pytest.approx(1.10005)
+
+
+def test_h4_follows_ny_clock_across_dst():
+    winter = s5([u(2010, 1, 4, 22, 30)])  # 17:30 EST
+    summer = s5([u(2010, 7, 5, 21, 30)])  # 17:30 EDT
+    assert closes(winter, "H4") == [u(2010, 1, 5, 2)]
+    assert closes(summer, "H4") == [u(2010, 7, 6, 1)]
+    assert bars.make_bars(winter, "H4")["ts_open"].to_list() == [u(2010, 1, 4, 22)]
+
+
+def test_daily_and_weekly_boundaries():
+    df = s5([
+        u(2010, 1, 3, 17, 53),  # Sunday 12:53 NY, pre-open -> Monday
+        u(2010, 1, 4, 12, 0),   # Monday 07:00 NY
+        u(2010, 1, 4, 23, 0),   # Monday 18:00 NY -> Tuesday
+        u(2010, 1, 8, 21, 30),  # Friday 16:30 NY
+        u(2010, 1, 8, 22, 30),  # Friday 17:30 NY -> next Monday
+    ])
+    assert closes(df, "D") == [u(2010, 1, 4, 22), u(2010, 1, 5, 22), u(2010, 1, 8, 22), u(2010, 1, 11, 22)]
+    assert bars.make_bars(df, "D")["n_s5"].to_list() == [2, 1, 1, 1]
+    assert closes(df, "W") == [u(2010, 1, 8, 22), u(2010, 1, 15, 22)]
+    assert bars.make_bars(df, "W")["ts_open"].to_list()[0] == u(2010, 1, 3, 22)
+
+
+def test_fall_back_day_h4_spans_both_one_oclocks():
+    # 2010-11-07: 01:00-02:00 EDT then 01:00-02:00 EST; 05:00 EST close = 10:00 UTC
+    df = s5([u(2010, 11, 7, 5, 30), u(2010, 11, 7, 6, 30), u(2010, 11, 7, 9, 30)])
+    b = bars.make_bars(df, "H4")
+    assert b["ts_close"].to_list() == [u(2010, 11, 7, 10)]
+    assert b["ts_open"].to_list() == [u(2010, 11, 7, 5)]
+
+
+@pytest.mark.parametrize("tf", bars.TIMEFRAMES)
+def test_no_bar_contains_its_future_through_dst(tf):
+    rng = random.Random(7)
+    base = u(2010, 3, 10)
+    times = sorted({base + dt.timedelta(seconds=5 * rng.randrange(0, 12 * 17280 * 30)) for _ in range(4000)})
+    b = bars.make_bars(s5(times), tf)  # make_bars asserts the invariant itself
+    assert b["n_s5"].sum() == len(times)
+    assert b["ts_close"].is_sorted() and b["ts_close"].is_unique().all()
+
+
+def test_future_leak_guard_fires(monkeypatch):
+    real = bars.bucket
+    monkeypatch.setattr(bars, "bucket", lambda df, tf: real(df, tf).with_columns(
+        pl.col("ts_close").dt.offset_by("-1m")))  # labels a bar one minute too early
+    with pytest.raises(AssertionError, match="after its close"):
+        bars.make_bars(s5([u(2010, 1, 4, 10, 0, 30)]), "M1")

@@ -10,8 +10,11 @@
 | Area | Decision |
 |---|---|
 | Instrument | EURUSD |
-| Primary data | Dukascopy tick data (bid/ask, free, ~2003→present) |
-| Cross-check data | HistData M1 (QA only); OANDA v20 candles (live-feed calibration) |
+| Primary data | OANDA v20 S5 bid/ask candles (the live venue; available from 2005), from 2010 on |
+| Cross-check data | Dukascopy ticks (manual browser download; scripted access is rate-limited) and HistData M1 — QA only |
+| Instruments | EURUSD (training head + all evaluation); GBPUSD, USDJPY for concept-layer pre-training only |
+| News v1 | Fixed schedule of major recurring events (NFP, CPI, FOMC, ECB); point-in-time calendar deferred |
+| Data location | Gitignored `data/` in the main checkout root, shared by all worktrees |
 | SMC concepts in scope | Market structure (swings, BOS, CHoCH, HTF bias) · Liquidity & sweeps (EQH/EQL, session/day highs-lows) · Order blocks / breakers · FVG + premium/discount/OTE |
 | SMC definitions | Being researched by a separate agent → must land as `docs/smc-spec.md` |
 | Style | Intraday multi-TF (H4/H1 bias, M15/M5 entries, killzones) **and** scalping (M1) |
@@ -34,7 +37,7 @@ An ensemble of these nets plus a gradient-boosted tree baseline decides **whethe
 ## 3. Architecture
 
 ```
-Dukascopy ticks ─► clean/QA ─► bid/ask bars (M1…H4, DST-aware NY time)
+OANDA S5 bid/ask ─► clean/QA ─► bid/ask bars (M1…H4, DST-aware NY time)
                                      │
                      SMC detectors (causal, Numba)  ◄── docs/smc-spec.md
                                      │
@@ -88,7 +91,7 @@ Each phase ends with a gate the user approves before the next begins.
 
 | # | Phase | Gate |
 |---|---|---|
-| 0 | Scaffold (uv, Python 3.12, Polars/Parquet, pytest); download Dukascopy ticks; QA (gaps, spikes, DST); build bid/ask bars; pull OANDA candles | Data QA report; Dukascopy-vs-OANDA difference measured |
+| 0 | Scaffold (uv, Python 3.12, Polars/Parquet, pytest); download OANDA S5 bid/ask (raw + manifest); QA (gaps, spikes, DST); build bid/ask bars; spot-check vs Dukascopy/HistData | Data QA report; cross-source difference measured |
 | 1 | Implement SMC detectors from `docs/smc-spec.md` + truncation tests | User signs off on detector output on charts |
 | 2 | Setup generator, triple-barrier labels, rule-only backtest, random-entry baseline | Raw edge known (even if negative) |
 | 3 | Validation harness: purged WF-CV, trial log, DSR/PBO, sealed holdout — **before any model** | Harness verified on synthetic data with known edge / no edge |
@@ -97,7 +100,7 @@ Each phase ends with a gate the user approves before the next begins.
 | 6 | OANDA practice account, 2–3 months; live-vs-backtest drift monitoring | Fills and slippage match backtest assumptions |
 | 7 | Live at minimum size; hard risk limits, kill switch, news blackout | Expectancy holds |
 
-**Scalping** is a separate branch after phase 4: M1 entries with tick-level costs.
+**Scalping** is a separate branch after phase 4: M1 entries with S5-level costs (OANDA spreads).
 
 ---
 
