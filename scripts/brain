@@ -21,6 +21,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -529,6 +530,156 @@ def cmd_status(a):
         print(f"  {s}: {len(doc.items(s))}")
 
 
+# ---------------------------------------------------------------- roadmap / work packages
+ROADMAP_PATH = "docs/roadmap.toml"
+STATE_FILE = "roadmap-state.json"   # on the brain branch: live, shared, not in BRAIN.md budget
+INTEGRATOR = "integrator"
+
+
+def load_roadmap(required: bool = True) -> dict | None:
+    """The WP graph from main's committed roadmap (one plan for every branch)."""
+    src = os.environ.get("BRAIN_ROADMAP")
+    text = None
+    if src:
+        text = Path(src).read_text()
+    else:
+        r = subprocess.run(["git", "show", f"main:{ROADMAP_PATH}"], capture_output=True, text=True)
+        if r.returncode == 0:
+            text = r.stdout
+        else:
+            local = Path(git("rev-parse", "--show-toplevel")) / ROADMAP_PATH
+            if local.exists():
+                print(f"brain: note: {ROADMAP_PATH} is not on main yet; using {local}", file=sys.stderr)
+                text = local.read_text()
+    if text is None:
+        if required:
+            raise BrainError(f"no roadmap: {ROADMAP_PATH} not found on main or in this checkout")
+        return None
+    raw = tomllib.loads(text)
+    wps = {}
+    for w in raw.get("wp", []):
+        if w["id"] in wps:
+            raise BrainError(f"roadmap: duplicate WP id {w['id']}")
+        w.setdefault("deps", []); w.setdefault("decisions", []); w.setdefault("paths", [])
+        w.setdefault("kind", "work")
+        wps[w["id"]] = w
+    decisions = raw.get("decisions", {})
+    for w in wps.values():
+        for dep in w["deps"]:
+            if dep not in wps:
+                raise BrainError(f"roadmap: {w['id']} depends on unknown WP {dep}")
+        for k in w["decisions"]:
+            if k not in decisions:
+                raise BrainError(f"roadmap: {w['id']} needs undeclared decision {k}")
+    rm = {"wps": wps, "decisions": decisions}
+    waves(rm)  # raises on cycles
+    return rm
+
+
+def waves(rm: dict) -> list[list[str]]:
+    placed, out = set(), []
+    while len(placed) < len(rm["wps"]):
+        nxt = [i for i, w in rm["wps"].items() if i not in placed and all(d in placed for d in w["deps"])]
+        if not nxt:
+            raise BrainError("roadmap: dependency cycle among " +
+                             ", ".join(sorted(set(rm["wps"]) - placed)))
+        out.append(nxt)
+        placed |= set(nxt)
+    return out
+
+
+def load_state(d: Path) -> dict:
+    f = d / STATE_FILE
+    st = json.loads(f.read_text()) if f.exists() else {}
+    st.setdefault("wps", {}); st.setdefault("decisions", {})
+    return st
+
+
+def save_state(d: Path, st: dict) -> None:
+    (d / STATE_FILE).write_text(json.dumps(st, indent=1, sort_keys=True) + "\n")
+
+
+def wp_status(rm: dict, st: dict, wid: str) -> tuple[str, list[str]]:
+    """(status, blockers). status: done|review|active|ready|awaiting-user|blocked."""
+    rec = st["wps"].get(wid, {})
+    if rec.get("status") in ("done", "review", "active"):
+        return rec["status"], []
+    w = rm["wps"][wid]
+    blockers = [d for d in w["deps"] if st["wps"].get(d, {}).get("status") != "done"]
+    blockers += [f"decision {k}" for k in w["decisions"] if k not in st["decisions"]]
+    if blockers:
+        return "blocked", blockers
+    return ("awaiting-user" if w["kind"] == "gate" else "ready"), []
+
+
+def unlocked(rm: dict, st: dict) -> set[str]:
+    return {i for i in rm["wps"] if wp_status(rm, st, i)[0] in ("ready", "awaiting-user")}
+
+
+def _wp(rm: dict, wid: str) -> dict:
+    if wid not in rm["wps"]:
+        raise BrainError(f"unknown WP {wid}")
+    return rm["wps"][wid]
+
+
+def cmd_wp_list(a):
+    rm = load_roadmap(); st = load_state(brain_dir())
+    for wid, w in rm["wps"].items():
+        if a.phase is not None and w["phase"] != a.phase:
+            continue
+        status, blockers = wp_status(rm, st, wid)
+        if a.ready and status not in ("ready", "awaiting-user"):
+            continue
+        rec = st["wps"].get(wid, {})
+        extra = (f"@{rec.get('agent')} {rec.get('branch')}" if status in ("active", "review")
+                 else ("waits: " + ", ".join(blockers)) if blockers else "")
+        print(f"{wid:6} {status:13} {w['lane']:20} {w['title'][:60]}" + (f"  [{extra}]" if extra else ""))
+    if a.ready:
+        pending = sorted({k for i, w in rm["wps"].items() if wp_status(rm, st, i)[0] == "blocked"
+                          and all(st["wps"].get(d, {}).get("status") == "done" for d in w["deps"])
+                          for k in w["decisions"] if k not in st["decisions"]})
+        if pending:
+            print("blocked only on USER decisions: " + ", ".join(f"{k} ({rm['decisions'][k]})" for k in pending))
+
+
+def cmd_wp_show(a):
+    rm = load_roadmap(); st = load_state(brain_dir())
+    w = _wp(rm, a.id)
+    status, blockers = wp_status(rm, st, a.id)
+    print(f"{a.id} · {w['title']}\nphase {w['phase']} · lane {w['lane']} · kind {w['kind']} · {status}")
+    print(f"deliverable: {w.get('deliverable', '')}\npaths: {', '.join(w['paths']) or '-'}")
+    if blockers:
+        print("waits on: " + ", ".join(blockers))
+    for dep in w["deps"]:
+        rec = st["wps"].get(dep, {})
+        if rec.get("note"):
+            print(f"handoff from {dep} ({rec.get('sha', '')}): {rec['note']}")
+    if a.id in st["wps"]:
+        print("state: " + json.dumps(st["wps"][a.id], sort_keys=True))
+
+
+def cmd_wp_waves(a):
+    rm = load_roadmap(); st = load_state(brain_dir())
+    for n, ws in enumerate(waves(rm)):
+        print(f"wave {n:2}: " + "  ".join(f"{i}{'✓' if wp_status(rm, st, i)[0] == 'done' else ''}" for i in ws))
+
+
+def roadmap_summary() -> list[str]:
+    rm = load_roadmap(required=False)
+    if rm is None:
+        return []
+    st = load_state(brain_dir())
+    by = {}
+    for i in rm["wps"]:
+        by.setdefault(wp_status(rm, st, i)[0], []).append(i)
+    out = [f"[roadmap] ready: {', '.join(by.get('ready', [])) or '-'} · "
+           f"active: {', '.join(by.get('active', [])) or '-'} · review: {', '.join(by.get('review', [])) or '-'}"]
+    if by.get("awaiting-user"):
+        out.append(f"[roadmap] gates awaiting USER approval: {', '.join(by['awaiting-user'])}")
+    out.append("[roadmap] pick work with `scripts/brain wp list --ready`; see docs/ROADMAP.md")
+    return out
+
+
 # ---------------------------------------------------------------- hooks
 def diff_stats(*diff_args: str) -> tuple[list[str], int]:
     """(paths, changed lines) for a git diff; binaries and lockfiles don't count toward lines."""
@@ -603,6 +754,12 @@ def cmd_hook_session_start(a):
           "protocol in AGENTS.md: check Active Work and Messages before starting, claim your task, "
           "record done/decisions/contract changes via scripts/brain.\n")
     print((d / "BRAIN.md").read_text(), end="")
+    try:
+        lines = roadmap_summary()
+    except (SystemExit, Exception) as e:
+        lines = [f"[roadmap] unavailable: {e}"]
+    if lines:
+        print("\n" + "\n".join(lines))
 
 
 def cmd_hook_stop(a):
@@ -756,6 +913,11 @@ def main(argv=None):
     s = sub.add_parser("decide", help="record a decision"); s.add_argument("text"); s.add_argument("--supersedes"); s.set_defaults(fn=cmd_decide)
     s = sub.add_parser("replace-section", help="rewrite a section from stdin")
     s.add_argument("section"); s.add_argument("--archive-old", action="store_true"); s.set_defaults(fn=cmd_replace_section)
+
+    wp = sub.add_parser("wp", help="roadmap work packages (docs/roadmap.toml)").add_subparsers(dest="wpcmd", required=True)
+    s = wp.add_parser("list", help="all WPs with live status"); s.add_argument("--phase", type=int); s.add_argument("--ready", action="store_true"); s.set_defaults(fn=cmd_wp_list)
+    s = wp.add_parser("show", help="one WP + handoff notes from its deps"); s.add_argument("id"); s.set_defaults(fn=cmd_wp_show)
+    wp.add_parser("waves", help="concurrency waves from the dependency graph").set_defaults(fn=cmd_wp_waves)
 
     sub.add_parser("compact", help="mechanical compaction + budget check").set_defaults(fn=cmd_compact)
     sub.add_parser("check", help="fail if over line budget").set_defaults(fn=cmd_check)
