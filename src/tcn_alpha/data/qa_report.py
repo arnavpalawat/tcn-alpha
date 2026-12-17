@@ -12,16 +12,28 @@ from tcn_alpha.data import candles, qa
 
 def analysable_years(years: list[int], instrument: str) -> tuple[list[int], list[int]]:
     """Split requested years into (allowed, sealed). Sealed-holdout years (d-cd2c) are never analysed
-    before Gate 4; the allowed range is still passed through splits.guard as a second lock."""
+    before Gate 4. Years before splits.SPLIT.dev_start.year are excluded from `allowed` (no data exists
+    there, and the guard would refuse them). Allowed years are passed through splits.guard as a second
+    lock, per segment: EURUSD guards the development part ("development") and the validation part
+    ("validation") separately, other instruments guard the whole span as "pretrain". Each segment is a
+    closed range ending just before its end, so the sealed start is never touched."""
     from tcn_alpha.data import splits
 
-    sealed_year = splits.SPLIT.sealed_start.year
-    allowed = [y for y in years if y < sealed_year]
+    sp = splits.SPLIT
+    allowed = [y for y in years if sp.dev_start.year <= y < sp.sealed_start.year]
     if allowed:
-        purpose = "development" if instrument in splits.EVALUATION_INSTRUMENTS else "pretrain"
-        splits.guard((dt.datetime(min(allowed), 1, 1, tzinfo=dt.timezone.utc),
-                      dt.datetime(max(allowed), 12, 31, 23, 59, 59, tzinfo=dt.timezone.utc)), purpose, instrument=instrument)
-    return allowed, [y for y in years if y >= sealed_year]
+        utc = dt.timezone.utc
+        if instrument in splits.EVALUATION_INSTRUMENTS:
+            segments = [("development", sp.dev_start, sp.dev_end), ("validation", sp.val_start, sp.val_end)]
+        else:
+            segments = [("pretrain", sp.dev_start, sp.sealed_start)]
+        for purpose, lo, hi in segments:
+            ys = [y for y in allowed if lo <= dt.datetime(y, 1, 1, tzinfo=utc) < hi]
+            if ys:
+                start = dt.datetime(min(ys), 1, 1, tzinfo=utc)
+                end = min(hi, dt.datetime(max(ys) + 1, 1, 1, tzinfo=utc)) - dt.timedelta(microseconds=1)
+                splits.guard((start, end), purpose, instrument=instrument)
+    return allowed, [y for y in years if y >= sp.sealed_start.year]
 
 
 def run(root: Path, instrument: str, years: list[int], granularity: str = "S5") -> pl.DataFrame:
