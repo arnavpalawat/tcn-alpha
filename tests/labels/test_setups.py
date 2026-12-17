@@ -7,6 +7,7 @@ result; every other stage runs on the real detectors.
 """
 
 import datetime as dt
+import json
 
 import polars as pl
 import pytest
@@ -352,3 +353,95 @@ def test_nothing_after_known_at_is_read():
     base = cands(bars_of(path), 1, **FAST)
     wild = bars_of(path[:58] + [(10, 80, -60, 30), (30, 90, -80, -50)] * 5)  # same history to S4, chaos after it
     assert cands(wild, 1, **FAST).equals(base)
+
+
+# ----------------------------------------------------------------------------- merged multi-source sweeps (injected)
+S1_AT = dt.datetime(2024, 1, 2, 8, 50, tzinfo=UTC)  # the real round-level sweep bar of long_path()
+
+
+def inject_sweep(groups, scales=None, types=None, ids=None, htf=1):
+    """Real `run_inputs` result with its sweep_breach events replaced by ONE merged breach at the S1 bar."""
+    b = bars_of(long_path())
+    r = suite(b, htf)
+    ev = r.events
+    scales = scales or [None] * len(groups)
+    types = types or list(groups)
+    ids = ids or [f"reg:M5:{t}:{k}" for k, t in enumerate(types)]
+    attrs = {"level_ids": ids, "level_types": types, "groups": list(groups), "scales": list(scales), "primary_level_id": ids[0],
+             "primary_level_type": types[0], "primary_group": groups[0], "primary_scale": scales[0], "n_levels": len(groups),
+             "level_id": ids[0], "level_type": types[0], "group": groups[0], "side": "SSL", "penetration_atr": 1.0,
+             "penetration_pips": 4.0, "close_beyond": False, "N": 3}
+    row = ev.filter(pl.col("type") == "sweep_breach").filter(pl.col("known_at") == S1_AT).row(0, named=True)
+    row = {**row, "event_id": "swp:M5:syn", "attrs": json.dumps(attrs), "direction": -1, "price": 1.1000}
+    r.events = pl.concat([ev.filter(pl.col("type") != "sweep_breach"), pl.DataFrame([row], schema=ev.schema)])
+    return b, r
+
+
+def run_syn(groups, scales=None, types=None, ids=None, **kw):
+    b, r = inject_sweep(groups, scales, types, ids)
+    return generate_setups_ex(b, "M5", SetupParams(**{"tp_groups": ("round",), "warmup_days": 0, **kw}), suite=r)
+
+
+def test_merged_swing_int_plus_eq_qualifies_through_eq():
+    res = run_syn(["swing", "eq"], ["int", None], ["swing_low", "eql"], ["sw-int", "eq-1"], s1_groups=("swing", "eq"))
+    r = res.candidates.row(0, named=True)
+    assert r["sweep_group"] == "eq" and r["s1_event_id"] == "swp:M5:syn"
+    assert res.funnel["s1"] == 1 and res.funnel["s1_rejected:swing_scale"] == 0
+    assert run_syn(["swing", "eq"], ["int", None], s1_groups=("swing",)).funnel["s1_rejected:swing_scale"] == 1  # eq not allowed
+
+
+def test_merged_swing_int_plus_ext_qualifies_through_ext_only():
+    res = run_syn(["swing", "swing"], ["int", "ext"], ["swing_low"] * 2, ["sw-int", "sw-ext"], s1_groups=("swing",))
+    assert res.candidates["sweep_group"].to_list() == ["swing"] and res.funnel["s1"] == 1
+    only_int = run_syn(["swing", "swing"], ["int", "int"], ["swing_low"] * 2, s1_groups=("swing",))
+    assert only_int.candidates.height == 0 and only_int.funnel["s1_rejected:swing_scale"] == 1
+
+
+def test_placebo_is_never_a_sweep_group():
+    allp = run_syn(["placebo", "placebo"], s1_groups=None)
+    assert allp.candidates.height == 0 and allp.funnel["s1_rejected:group"] == 1
+    mixed = run_syn(["placebo", "round"], s1_groups=None)
+    assert mixed.candidates["sweep_group"].to_list() == ["round"]
+    assert run_syn(["placebo", "round"], s1_groups=("placebo", "round")).candidates["sweep_group"].to_list() == ["round"]
+
+
+def test_no_allowed_source_is_rejected_with_the_right_reason():
+    wrong_group = run_syn(["pd", "round"], s1_groups=("swing",))
+    assert wrong_group.candidates.height == 0 and wrong_group.funnel["s1_rejected:group"] == 1
+    wrong_scale = run_syn(["swing", "pd"], ["int", None], s1_groups=("swing", "pd"), s1_swing_scales=("ext",))
+    assert wrong_scale.candidates["sweep_group"].to_list() == ["pd"]  # pd source still qualifies
+    only_swing = run_syn(["swing", "round"], ["int", None], s1_groups=("swing",), s1_swing_scales=("ext",))
+    assert only_swing.candidates.height == 0 and only_swing.funnel["s1_rejected:swing_scale"] == 1
+
+
+def test_amd_slice_fires_when_asia_low_is_a_non_primary_source():
+    both = run_syn(["round", "asia"], None, ["round", "asia_low"], s1_groups=("round", "asia"))
+    assert both.candidates["slice_amd"].to_list() == [True]  # London sweep bar, S2 closes back above the level
+    assert run_syn(["round", "asia"], None, ["round", "asia_high"], s1_groups=("round", "asia")).candidates["slice_amd"][0] is False
+    assert run_syn(["round"], None, ["round"]).candidates["slice_amd"][0] is False
+
+
+# ----------------------------------------------------------------------------- replayed OB state at birth
+def with_ob_state(**state):
+    b = bars_of(long_path())
+    r = suite(b)
+    ev = r.events.with_columns(pl.when(pl.col("type") == "order_block").then(
+        pl.col("state").map_elements(lambda s: json.dumps({**json.loads(s), **state}), return_dtype=pl.String)).otherwise(pl.col("state")).alias("state"))
+    r.events = ev
+    return b, r
+
+
+def test_ob_born_invalidated_is_skipped_and_the_fvg_forms_the_setup():
+    b, r = with_ob_state(invalidated_at="2024-01-02T09:05:00+00:00", ended_at="2024-01-02T09:05:00+00:00")
+    # the OB event carrying the S2 break is dead at birth; the impulse FVG alone is the zone
+    only_ob_dead = generate_setups_ex(b, "M5", SetupParams(**FAST), suite=r)
+    assert only_ob_dead.candidates["zone_type"].to_list() == ["fvg"] and only_ob_dead.candidates["s3_event_id"][0].startswith("fvg:")
+    assert generate_setups_ex(b, "M5", SetupParams(**FAST, use_fvg=False), suite=r).candidates.height == 0
+    assert generate_setups_ex(b, "M5", SetupParams(**FAST, use_fvg=False), suite=r).funnel["s3_no_zone"] == 1
+
+
+def test_ob_touched_before_s3_still_needs_a_fresh_touch_after_s3(long_res):
+    b, r = with_ob_state(touched_at="2024-01-02T09:05:00+00:00", mitigated_close_at="2024-01-02T09:05:00+00:00")
+    got = generate_setups_ex(b, "M5", SetupParams(**FAST), suite=r).candidates
+    assert got.height == 1 and got["zone_type"][0] == "ob"
+    assert got["s4_at"][0] > got["s3_at"][0] and got.equals(long_res.candidates)  # same S4 as the untouched case (09:45)
