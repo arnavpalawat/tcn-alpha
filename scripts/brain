@@ -359,29 +359,35 @@ def cmd_claim(a):
         raise BrainError(f"agent '{agent}' names branch '{agent}', but you're on '{branch}'. "
                          "Run scripts/brain from your own worktree, or pass --branch.")
     with transaction(f"claim {clean(a.task)[:50]}") as (doc, _):
-        conflicts = []
-        for line in doc.items("Active Work"):
-            f = claim_fields(line)
-            if f["agent"] == agent:
-                continue
-            theirs = f["files"] or [""]
-            mine = files or [""]
-            if any(overlaps(x, y) for x in mine for y in theirs):
-                conflicts.append(line)
-        if conflicts and not a.force:
-            print("brain: claim overlaps existing work:", file=sys.stderr)
-            for c in conflicts:
-                print("  " + c, file=sys.stderr)
-            print("Coordinate first: `scripts/brain msg --to <agent> \"...\"`, "
-                  "narrow --files, or re-run with --force if intentional.", file=sys.stderr)
-            raise SystemExit(3)
-        cid = new_id("w", doc)
-        line = SEP.join([f"- [{cid}] {stamp()}", f"@{agent}", branch, clean(a.task)])
-        if files:
-            line += SEP + "files: " + ", ".join(files)
-        doc.add("Active Work", line)
+        cid = add_claim(doc, a.task, files, agent, branch, a.force)
     print(f"brain: claimed {cid} as @{agent} on branch {branch}", file=sys.stderr)
     print(cid)
+
+
+def add_claim(doc: Doc, task: str, files: list[str], agent: str, branch: str, force: bool) -> str:
+    """Append a claim line; exit 3 if it overlaps another agent's claimed paths."""
+    conflicts = []
+    for line in doc.items("Active Work"):
+        f = claim_fields(line)
+        if f["agent"] == agent:
+            continue
+        theirs = f["files"] or [""]
+        mine = files or [""]
+        if any(overlaps(x, y) for x in mine for y in theirs):
+            conflicts.append(line)
+    if conflicts and not force:
+        print("brain: claim overlaps existing work:", file=sys.stderr)
+        for c in conflicts:
+            print("  " + c, file=sys.stderr)
+        print("Coordinate first: `scripts/brain msg --to <agent> \"...\"`, "
+              "narrow --files, or re-run with --force if intentional.", file=sys.stderr)
+        raise SystemExit(3)
+    cid = new_id("w", doc)
+    line = SEP.join([f"- [{cid}] {stamp()}", f"@{agent}", branch, clean(task)])
+    if files:
+        line += SEP + "files: " + ", ".join(files)
+    doc.add("Active Work", line)
+    return cid
 
 
 def _take_claim(doc: Doc, cid: str) -> str:

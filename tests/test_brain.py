@@ -16,7 +16,8 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAM
            "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}
 
 
-class BrainTest(unittest.TestCase):
+class BrainCase(unittest.TestCase):
+    """Throwaway repo + brain; helpers only (no tests)."""
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "proj"
@@ -63,7 +64,8 @@ class BrainTest(unittest.TestCase):
     def text(self):
         return (self.bdir / "BRAIN.md").read_text()
 
-    # ------------------------------------------------------------------
+
+class BrainTest(BrainCase):
     def test_init_creates_orphan_branch_worktree(self):
         self.assertTrue((self.bdir / "BRAIN.md").exists())
         # orphan: brain branch shares no history with main
