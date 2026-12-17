@@ -107,3 +107,17 @@ def test_fall_back_sunday_h4_close_at_ambiguous_one_am():
 def test_off_session_definition():
     ts = pl.Series([u(2010, 1, 3, 21, 59), u(2010, 1, 3, 22, 0), u(2010, 1, 8, 21, 59), u(2010, 1, 8, 22, 0)]).cast(pl.Datetime("us", "UTC"))
     assert pl.DataFrame({"ts": ts}).select(bars.off_session_expr())["ts"].to_list() == [True, False, False, True]
+
+
+def test_build_year_files_by_ts_close_year(tmp_path, monkeypatch):
+    # an H1 bar closing exactly at 2024-01-01 00:00 UTC belongs to the 2024 file, never 2023
+    times = [u(2023, 12, 29, 21, 30), u(2023, 12, 31, 23, 30), u(2024, 1, 2, 12, 0)]
+    data = s5(times)
+    monkeypatch.setattr(bars.candles, "load", lambda root, inst, g, lo, hi: data.filter(
+        (pl.col("ts").dt.date() >= lo) & (pl.col("ts").dt.date() < hi)))
+    bars.build_year(tmp_path, "EUR_USD", 2023)
+    bars.build_year(tmp_path, "EUR_USD", 2024)
+    h23 = pl.read_parquet(bars.bars_path(tmp_path, "EUR_USD", "H1", 2023))["ts_close"].to_list()
+    h24 = pl.read_parquet(bars.bars_path(tmp_path, "EUR_USD", "H1", 2024))["ts_close"].to_list()
+    assert u(2024, 1, 1, 0) in h24 and u(2024, 1, 1, 0) not in h23
+    assert all(t.year == 2023 for t in h23) and all(t.year == 2024 for t in h24)
