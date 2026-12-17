@@ -163,3 +163,86 @@ def test_gapped_limit_fills_at_better_open_and_stop_entry_at_worse_open():
                        Order(side=-1, units=1, type="stop", price=1.0950)]})
     px = {p.side: p.entry_price for p in b.positions()}
     assert px[1] == pytest.approx(1.0900 + SPR) and px[-1] == pytest.approx(1.0900)
+
+
+# ---- same-bar SL + TP: tie resolution -----------------------------------------------------------
+def tie_run(candles, entry_bar=None, order=None):
+    """Long entered at bar 1 open (ask 1.1002); bar 2 range covers both SL 1.0990 and TP 1.1010."""
+    bars = [bar(0, 1.1, 1.1, 1.1, 1.1), bar(1, 1.1000, 1.1001, 1.0999, 1.1000),
+            bar(2, 1.1000, 1.1012, 1.0988, 1.1000)]
+    b = SimBroker(s5=frame(candles) if candles else None)
+    feed(b, bars, {0: [order or Order(side=1, units=1, sl=1.0990, tp=1.1010)]})
+    return b
+
+
+def test_same_bar_tp_first_in_s5_order():
+    b = tie_run([s5(2, 3, 1.1000, 1.1012, 1.1000, 1.1011), s5(2, 9, 1.1011, 1.1011, 1.0988, 1.0990)])
+    (t,) = b.trades
+    assert t["exit_reason"] == "take_profit" and t["tie_rule"] == "s5_order"
+    assert t["exit_price"] == pytest.approx(1.1010) and t["exit_ts"] == T0 + 2 * M5 + dt.timedelta(seconds=15)
+
+
+def test_same_bar_sl_first_in_s5_order():
+    b = tie_run([s5(2, 2, 1.1000, 1.1000, 1.0988, 1.0990), s5(2, 8, 1.0990, 1.1012, 1.0990, 1.1010)])
+    (t,) = b.trades
+    assert t["exit_reason"] == "stop_loss" and t["tie_rule"] == "s5_order"
+    assert t["exit_price"] == pytest.approx(1.0990)
+
+
+def test_both_in_one_s5_candle_is_stop_first():
+    b = tie_run([s5(2, 4, 1.1000, 1.1012, 1.0988, 1.1000)])
+    (t,) = b.trades
+    assert t["exit_reason"] == "stop_loss" and t["tie_rule"] == "s5_same_candle_stop_first"
+
+
+def test_missing_s5_is_stop_first():
+    for candles in (None, [s5(0, 0, 1.1, 1.1, 1.1, 1.1)]):  # no S5 at all / none inside bar 2
+        (t,) = tie_run(candles).trades
+        assert t["exit_reason"] == "stop_loss" and t["tie_rule"] == "no_s5_stop_first"
+        assert t["exit_ts"] == T0 + 3 * M5
+
+
+def test_s5_inconsistent_with_bar_is_stop_first():
+    (t,) = tie_run([s5(2, 4, 1.1000, 1.1001, 1.0999, 1.1000)]).trades
+    assert t["exit_reason"] == "stop_loss" and t["tie_rule"] == "s5_incomplete_stop_first"
+
+
+def test_stop_gapped_inside_bar_fills_at_s5_open():
+    b = tie_run([s5(2, 0, 1.1000, 1.1001, 1.0999, 1.1000), s5(2, 6, 1.0970, 1.0971, 1.0968, 1.0969)])
+    (t,) = b.trades
+    assert t["exit_price"] == pytest.approx(1.0970) and t["exit_reason"] == "stop_loss"
+
+
+def test_limit_entry_bar_ignores_tp_but_honors_sl():
+    # limit buy at 1.1000 fills in the same bar whose range also reaches TP and SL; TP could have
+    # preceded the fill, so only the SL counts. Without S5 that is stop-first.
+    bars = [bar(0, 1.1, 1.1, 1.1, 1.1), bar(1, 1.1010, 1.1020, 1.0980, 1.1000)]
+    b = SimBroker()
+    feed(b, bars, {0: [Order(side=1, units=1, type="limit", price=1.1000, sl=1.0990, tp=1.1015)]})
+    assert b.trades[0]["exit_reason"] == "stop_loss" and b.trades[0]["tie_rule"] == "no_s5_stop_first"
+    b = SimBroker()
+    feed(b, [bars[0], bar(1, 1.1010, 1.1020, 1.0998, 1.1015)],
+         {0: [Order(side=1, units=1, type="limit", price=1.1000, sl=1.0990, tp=1.1015)]})
+    assert b.trades == [] and len(b.positions()) == 1  # TP-only in the entry bar is not honored
+
+
+def test_close_position_and_rejected_bad_stop():
+    bars = [bar(0, 1.1, 1.1, 1.1, 1.1), bar(1, 1.1000, 1.1002, 1.0998, 1.1000), bar(2, 1.1010, 1.1011, 1.1009, 1.1010)]
+    b = SimBroker()
+    feed(b, bars[:2], {0: [Order(side=1, units=1000, tag="x")]})
+    b.close_position(b.positions()[0].id)
+    (f,) = b.on_bar(bars[2])
+    assert f.reason == "close" and f.side == -1 and f.price == pytest.approx(1.1010)
+    assert b.trades[0]["tag"] == "x" and b.positions() == []
+    b = SimBroker()  # long whose SL is above the entry fill is rejected, not opened
+    feed(b, bars[:2], {0: [Order(side=1, units=1, sl=1.2000)]})
+    assert b.positions() == [] and len(b.rejected) == 1
+
+
+def test_order_validation():
+    with pytest.raises(ValueError):
+        Order(side=1, units=1, type="limit").validate()
+    with pytest.raises(ValueError):
+        Order(side=1, units=1, sl=1.2, tp=1.1).validate()
+    with pytest.raises(ValueError):
+        Order(side=0, units=1).validate()
