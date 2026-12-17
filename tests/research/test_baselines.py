@@ -50,9 +50,10 @@ def cand(bars, dec, cid, d=1, sl=-10, tp=10, extra=None):
             "tp": ref + d * abs(tp) * PIP, "warmup": False, **(extra or {})}
 
 
-def make_world(seed, n_days=60, n_cand=80, drift=0.0, horizon=24, sl_pips=8, tp_pips=16, spread=0.8):
+def make_world(seed, n_days=60, n_cand=80, drift=0.0, horizon=24, sl_pips=8, tp_pips=16, spread=0.8, drift_bars=None, s3_gap=6):
     """Contiguous M5 random-walk market (open == previous close), killzone candidates and, with drift > 0,
-    a planted edge: `drift` pips per bar in the candidate's direction for `horizon` bars after its decision bar."""
+    a planted edge: `drift` pips per bar in the candidate's direction for `drift_bars` (default horizon) bars
+    after its decision bar."""
     rng = np.random.default_rng(seed)
     start = dt.datetime(2015, 1, 5, tzinfo=UTC)
     n = n_days * 288
@@ -67,7 +68,7 @@ def make_world(seed, n_days=60, n_cand=80, drift=0.0, horizon=24, sl_pips=8, tp_
     dirs = rng.choice([-1, 1], size=len(dec))
     rets = rng.normal(0, 1.5 * PIP, n)
     for i, d in zip(dec, dirs):
-        rets[i + 1 : i + 1 + horizon] += d * drift * PIP
+        rets[i + 1 : i + 1 + (drift_bars or horizon)] += d * drift * PIP
     c = 1.1 + np.cumsum(rets)
     o = np.concatenate([[1.1], c[:-1]])
     h = np.maximum(o, c) + np.abs(rng.normal(0, 0.5 * PIP, n))
@@ -76,10 +77,10 @@ def make_world(seed, n_days=60, n_cand=80, drift=0.0, horizon=24, sl_pips=8, tp_
     rows = []
     for j, (i, d) in enumerate(zip(dec, dirs)):
         r = cand(bars, int(i), f"c{j:04d}", int(d), sl_pips, tp_pips, extra={"killzone": str(kz[i])})
-        p3 = c[i - 6]
+        p3 = c[i - s3_gap]
         gap = rng.uniform(1, 8) * PIP  # varied zone distance from price
         near = p3 - gap if d == 1 else p3 + gap
-        r.update(s3_at=bars["ts_close"][int(i) - 6], zone_top=near if d == 1 else near + 4 * PIP,
+        r.update(s3_at=bars["ts_close"][int(i) - s3_gap], zone_top=near if d == 1 else near + 4 * PIP,
                  zone_bottom=near - 4 * PIP if d == 1 else near)
         rows.append(r)
     return bars, frame(rows)
@@ -196,3 +197,80 @@ def test_placebo_zones_keep_context_height_distances_and_s4_rule():
             assert b["bid_h"] >= r["zone_bottom"] and mid <= r["zone_top"]
     again = bl.placebo_zone_entries(cands, bars, cfg)
     assert z.equals(again) and not z.equals(bl.placebo_zone_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=8, seed=4)))
+
+
+# ---- planted edge / no edge ---------------------------------------------------------------------
+def run_world(tmp_path, seed, drift, *, k=40, name="t.jsonl", horizon=24, **kw):
+    bars, cands = make_world(seed, n_days=90, n_cand=120, drift=drift, horizon=horizon, **kw)
+    cfg = bl.BaselineConfig(horizon=horizon, k_draws=k, seed=1, n_boot=400, test_span=dt.timedelta(days=30))
+    return bl.run_baselines(cands, bars, None, cfg, FixedCosts(), log_path=tmp_path / name)
+
+
+@pytest.fixture(scope="module")
+def planted(tmp_path_factory):
+    """Edge tied to the entry bar itself: a short burst right after the decision bar, S3 well before it."""
+    return run_world(tmp_path_factory.mktemp("planted"), seed=21, drift=2.0, drift_bars=3, horizon=6, s3_gap=20)
+
+
+@pytest.fixture(scope="module")
+def context_edge(tmp_path_factory):
+    """Edge carried by the setup context (drift over the whole horizon starting at S3+gap): placebo zones share it."""
+    return run_world(tmp_path_factory.mktemp("context"), seed=21, drift=0.4)
+
+
+@pytest.fixture(scope="module")
+def noedge(tmp_path_factory):
+    return run_world(tmp_path_factory.mktemp("noedge"), seed=21, drift=0.0)
+
+
+def test_planted_edge_ranks_real_above_every_placebo(planted):
+    assert planted.real["mean_R"] > 0.2 and planted.consistency.ok
+    for arm in bl.ARMS:
+        a = planted.arms[arm]
+        assert a.percentile["mean_R"] >= 95 and a.p_value["mean_R"] <= 0.05, (arm, a.p_value)
+        assert a.spa.p_consistent < 0.05 and a.mean_diff_R > 0.2, (arm, a.spa)
+    assert planted.spa_flat.p_consistent < 0.05
+
+
+def test_context_edge_beats_random_entries_but_not_placebo_zones(context_edge):
+    """The zone arm isolates the zone: an edge that lives in the setup context is shared by zone placebos."""
+    rnd, zone = context_edge.arms["random_entry"], context_edge.arms["placebo_zone"]
+    assert rnd.percentile["mean_R"] >= 99 and rnd.spa.p_consistent < 0.05
+    assert zone.p_value["mean_R"] > 0.05
+
+
+def test_no_edge_real_is_not_significantly_better(noedge):
+    assert noedge.real["mean_R"] < 0.1
+    for arm in bl.ARMS:
+        a = noedge.arms[arm]
+        assert a.p_value["mean_R"] > 0.05 and a.spa.p_consistent > 0.05, (arm, a.p_value, a.spa)
+    assert noedge.spa_flat.p_consistent > 0.05  # costs make "always flat" at least as good
+
+
+# ---- trial log and folds ------------------------------------------------------------------------
+def test_every_configuration_reaches_the_trial_log(tmp_path):
+    from tcn_alpha.validation import trials
+
+    bars, cands = make_world(9, n_days=40, n_cand=40)
+    log = tmp_path / "trials.jsonl"
+    for horizon, k in ((24, 5), (12, 5), (24, 7)):
+        cfg = bl.BaselineConfig(horizon=horizon, k_draws=k, n_boot=50, test_span=dt.timedelta(days=15))
+        bl.run_baselines(cands, bars, None, cfg, FixedCosts(), setup_params={"W1": 12}, log_path=log)
+    recs = trials.read_trials(log_path=log)
+    assert trials.count_trials(log_path=log) == 9  # 3 configurations x 3 arms
+    assert sorted({r["experiment"] for r in recs}) == ["p2_5/placebo_zone", "p2_5/random_entry", "p2_5/rule_only"]
+    keys = {(r["experiment"], r["params"]["horizon"], r["params"]["k_draws"]) for r in recs}
+    assert len(keys) == 9 and all(r["params"]["setup"] == {"W1": 12} and r["folds"] for r in recs)
+    assert all(len(r["returns"]) > 0 for r in recs)
+
+
+def test_per_fold_table_covers_only_usable_rows():
+    bars, cands = make_world(9, n_days=60, n_cand=60)
+    cands = cands.with_columns(pl.when(pl.col("candidate_id") < "c0010").then(True).otherwise(False).alias("warmup"))
+    cfg = bl.BaselineConfig(horizon=24, k_draws=3, n_boot=50, test_span=dt.timedelta(days=20))
+    lab = bl.label_set(cands, bars, None, cfg, FixedCosts())
+    usable, counts = bl.split_usable(lab)
+    assert counts["warmup"] == 10
+    folds = bl.fold_table(usable, {}, cfg)
+    assert folds["n"].sum() == usable.height and folds.height >= 2
+    assert (folds["test_start"].diff().drop_nulls() == dt.timedelta(days=20)).all()

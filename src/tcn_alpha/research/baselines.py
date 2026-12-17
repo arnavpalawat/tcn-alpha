@@ -25,8 +25,10 @@ close, so they agree exactly only without an open/close gap (see `check_label_en
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -35,6 +37,7 @@ from tcn_alpha.backtest.broker import Order
 from tcn_alpha.backtest.engine import run_backtest
 from tcn_alpha.labels.barrier import label_candidates
 from tcn_alpha.smc.sessions import KILLZONES
+from tcn_alpha.validation import cv, stats, trials
 
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 NY_TZ = "America/New_York"
@@ -373,3 +376,153 @@ def placebo_zone_entries(real: pl.DataFrame, bars, cfg: BaselineConfig) -> pl.Da
                     rows.append({**_placebo_row(r, "z", k, j, A), "s3_at": r["s3_at"], "zone_top": top,
                                  "zone_bottom": bot})
     return _placebo_frame(rows)
+
+
+# ---- comparison ----------------------------------------------------------------------------------
+METRICS = ("hit_rate", "mean_R", "sharpe")
+ARMS = ("random_entry", "placebo_zone")
+
+
+def trade_metrics(r) -> dict:
+    """Per-trade metrics of net R: n, hit_rate (net R > 0), mean_R, sharpe (per trade, not annualized), total_R."""
+    x = np.asarray(r, dtype=float)
+    if x.size == 0:
+        return {"n": 0, "hit_rate": math.nan, "mean_R": math.nan, "sharpe": math.nan, "total_R": 0.0}
+    return {"n": int(x.size), "hit_rate": float((x > 0).mean()), "mean_R": float(x.mean()),
+            "sharpe": stats.sharpe(x), "total_R": float(x.sum())}
+
+
+def _rank_in(draws: np.ndarray, real: float) -> tuple[float, float]:
+    """(percentile of `real` among placebo draws, one-sided p = share of draws >= real, +1 smoothed)."""
+    d = draws[~np.isnan(draws)]
+    if d.size == 0 or math.isnan(real):
+        return math.nan, math.nan
+    return 100.0 * ((d < real).mean() + 0.5 * (d == real).mean()), (1.0 + (d >= real).sum()) / (d.size + 1.0)
+
+
+@dataclass
+class ArmComparison:
+    arm: str
+    draws: pl.DataFrame  # one row per placebo draw: draw, n, hit_rate, mean_R, sharpe, total_R
+    pooled: dict  # trade_metrics over all usable placebo trades
+    percentile: dict  # metric -> percentile of the real value among the draws
+    p_value: dict  # metric -> one-sided p (share of draws >= real)
+    coverage: float  # share of usable real candidates with at least one usable placebo trade
+    same_entry_share: float  # share of placebo trades entering on the same bar as their real candidate
+    n_pairs: int
+    mean_diff_R: float  # mean over paired candidates of (real R - mean placebo R)
+    spa: stats.SPAResult | None  # real (paired per candidate) vs this baseline
+
+
+def _paired(real: pl.DataFrame, plc: pl.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Real R and mean placebo R per real candidate (those with a placebo), in known_at order."""
+    m = plc.group_by("real_id").agg(pl.col("ret_R").mean().alias("plc_R"))
+    j = real.join(m, left_on="candidate_id", right_on="real_id").sort("known_at", "candidate_id")
+    return j["ret_R"].to_numpy(), j["plc_R"].to_numpy()
+
+
+def compare_arm(arm: str, real: pl.DataFrame, plc: pl.DataFrame, cfg: BaselineConfig) -> ArmComparison:
+    """`real`, `plc`: usable labelled rows (`split_usable`); plc carries real_id and draw."""
+    rows = [{"draw": k, **trade_metrics(g["ret_R"].to_numpy())} for (k,), g in
+            sorted(plc.partition_by("draw", as_dict=True).items())]
+    draws = pl.DataFrame(rows, schema={"draw": pl.Int64, "n": pl.Int64, "hit_rate": pl.Float64, "mean_R": pl.Float64,
+                                       "sharpe": pl.Float64, "total_R": pl.Float64})
+    rm = trade_metrics(real["ret_R"].to_numpy())
+    pct, pv = {}, {}
+    for m in METRICS:
+        pct[m], pv[m] = _rank_in(draws[m].to_numpy(), rm[m])
+    r, b = _paired(real, plc)
+    spa = stats.spa_test(r, b, n_boot=cfg.n_boot, seed=cfg.seed) if r.size >= 3 else None
+    same = plc.join(real.select(pl.col("candidate_id").alias("real_id"), pl.col("known_at").alias("real_known")),
+                    on="real_id")
+    return ArmComparison(
+        arm, draws, trade_metrics(plc["ret_R"].to_numpy()), pct, pv,
+        r.size / real.height if real.height else math.nan,
+        float((same["known_at"] == same["real_known"]).mean()) if same.height else math.nan,
+        int(r.size), float((r - b).mean()) if r.size else math.nan, spa)
+
+
+def fold_table(real: pl.DataFrame, plcs: Mapping[str, pl.DataFrame], cfg: BaselineConfig) -> pl.DataFrame:
+    """Per walk-forward test window: real vs each baseline (pooled over draws; baseline rows are linked to
+    the window by their real candidate). `real` must already be usable (non-null t0/t1, not censored)."""
+    if real.height == 0:
+        return pl.DataFrame()
+    out = []
+    folds = cv.walk_forward_folds(real, test_span=cfg.test_span, first_test_start=real["t0"].min(), min_train=0)
+    for f in folds:
+        test = real[f.test]
+        ids = test["candidate_id"]
+        m = trade_metrics(test["ret_R"].to_numpy())
+        row = {"fold": f.index, "test_start": f.test_start, "test_end": f.test_end, "n": m["n"],
+               "hit_rate": m["hit_rate"], "mean_R": m["mean_R"], "sharpe": m["sharpe"]}
+        for arm, plc in plcs.items():
+            pm = trade_metrics(plc.filter(pl.col("real_id").is_in(ids.to_list()))["ret_R"].to_numpy())
+            row[f"{arm}_n_per_draw"] = pm["n"] / cfg.k_draws
+            row[f"{arm}_mean_R"] = pm["mean_R"]
+            row[f"{arm}_hit_rate"] = pm["hit_rate"]
+        out.append(row)
+    return pl.DataFrame(out)
+
+
+def _clean(x):
+    """JSON-safe (log_trial forbids NaN): numpy scalars to python, NaN/inf to None."""
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v) for v in x]
+    if isinstance(x, (np.floating, np.integer)):
+        x = x.item()
+    return None if isinstance(x, float) and not math.isfinite(x) else x
+
+
+@dataclass
+class BaselineResult:
+    cfg: BaselineConfig
+    real: dict  # trade_metrics of the usable real trades
+    exclusions: dict[str, int]
+    consistency: ConsistencyReport | None
+    arms: dict[str, ArmComparison]
+    spa_flat: stats.SPAResult | None  # real vs always-flat
+    folds: pl.DataFrame
+    trials: list[dict] = field(default_factory=list)
+    n_candidates: int = 0
+
+
+def run_baselines(candidates: pl.DataFrame, bars, s5: pl.DataFrame | None, cfg: BaselineConfig, costs=None, *,
+                  setup_params: Mapping | None = None, log_path: Path | None = None, engine_check: bool = True,
+                  tol_R: float = 1e-6, time_tol_R: float = 1e-6) -> BaselineResult:
+    """Rule-only SMC vs matched random entries vs placebo zones, net of costs; logs one trial per arm.
+
+    `candidates`: the P2.3 schema (zone_*, s3_at needed for the placebo-zone arm). `setup_params`: the
+    generator's `SetupParams.as_dict()`, stored in every trial so setup variants stay distinguishable.
+    `log_path=None` appends to the project trial log (real runs); tests pass a temp path."""
+    check_candidates(candidates)
+    lab = label_set(candidates, bars, s5, cfg, costs)
+    real, excl = split_usable(lab)
+    cons = (check_label_engine(lab, bars, s5, cfg, costs, tol_R=tol_R, time_tol_R=time_tol_R)
+            if engine_check else None)
+    gens = {"random_entry": matched_random_entries(real.select(candidates.columns), bars, cfg, candidates),
+            "placebo_zone": placebo_zone_entries(real.select(candidates.columns), bars, cfg)}
+    plcs = {a: split_usable(label_set(g, bars, s5, cfg, costs))[0] if g.height else None for a, g in gens.items()}
+    plcs = {a: p if p is not None else pl.DataFrame(schema={**lab.schema, "real_id": pl.String, "draw": pl.Int64})
+            for a, p in plcs.items()}
+    arms = {a: compare_arm(a, real, plcs[a], cfg) for a in ARMS}
+    r = real.sort("known_at", "candidate_id")["ret_R"].to_numpy()
+    flat = stats.spa_test(r, None, n_boot=cfg.n_boot, seed=cfg.seed) if r.size >= 3 else None
+    folds = fold_table(real, plcs, cfg)
+    res = BaselineResult(cfg, trade_metrics(r), excl, cons, arms, flat, folds, n_candidates=candidates.height)
+    fold_ids = folds["fold"].to_list() if folds.height else []
+    base = {**cfg.as_dict(), "setup": dict(setup_params) if setup_params else None, "n_candidates": candidates.height}
+    series = {"rule_only": r}
+    for a in ARMS:
+        _, b = _paired(real, plcs[a])
+        series[a] = b
+    for arm, ret in series.items():
+        a = arms.get(arm)
+        met = {**(res.real if a is None else a.pooled), "exclusions": excl,
+               **({} if a is None else {"percentile": a.percentile, "p_value": a.p_value, "coverage": a.coverage,
+                                        "spa_p_consistent": a.spa.p_consistent if a.spa else None})}
+        res.trials.append(trials.log_trial(f"p2_5/{arm}", _clean({**base, "arm": arm}), folds=fold_ids,
+                                           returns=[float(x) for x in ret], metrics=_clean(met),
+                                           log_path=log_path))
+    return res
