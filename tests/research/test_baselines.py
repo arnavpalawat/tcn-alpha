@@ -321,7 +321,6 @@ def test_session_gate_features_come_from_the_sessions_detector():
     assert f.height == bars.height and set(f["sess_in_rollover"].unique()) == {0, 1}
 
 
-@pytest.mark.xfail(reason="awaiting fix/label-time-exit", strict=False)
 def test_time_exit_matches_engine_across_an_open_close_gap():
     mids = [1.1000] * 4 + [1.1003] * 4  # bar 4 opens 3 pips above bar 3's close
     a = np.array(mids)
