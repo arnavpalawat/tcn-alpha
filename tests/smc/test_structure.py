@@ -163,3 +163,51 @@ def test_features_state_seq_state_and_bars_since():
 def test_contract_t1_t4_t5():
     assert_detector_contract(lambda: MarketStructure("M5"), random_bars(400, seed=0))
     assert_detector_contract(lambda: MarketStructure("M5", n_int=2, n_ext=6, disp_params={"m": 1.0}), random_bars(300, seed=9))
+
+
+def mirror(rows):
+    return [(2.2 - l, 2.2 - h, 2.2 - c) for h, l, c in rows]
+
+
+def prot_prices(rows, scale="int"):
+    det = MarketStructure("M5", n_int=2, n_ext=40)
+    out = []
+    for bar in bars(rows).iter_rows(named=True):
+        det.update(bar)
+        p = det.scales[scale].protected()
+        out.append(p.price if p else None)
+    return out, det
+
+
+@pytest.mark.parametrize("flip", [False, True], ids=["bear_choch", "bull_choch_mirrored"])
+def test_failed_choch_fires_back_before_a_new_swing_confirms(flip):
+    sgn = -1 if flip else 1
+    rows = zig(UP + [1.111]) + [(1.1262, 1.1100, 1.1260)]  # reclaims the top on the very next bar
+    rows = mirror(rows) if flip else rows
+    r, b = run(rows)
+    es = evs(r)
+    assert [(e.type, e.direction) for e in es[-2:]] == [("choch", -sgn), ("choch", sgn)]
+    first, back = es[-2:]
+    assert back.price == pytest.approx(1.1251 if not flip else 2.2 - 1.1251)  # the prior-trend extreme
+    assert back.attrs["protected_is_extreme"] and not first.attrs["protected_is_extreme"]
+    assert back.attrs["state_before"] == -sgn and back.attrs["state_after"] == sgn
+    assert r.features["struct_int_state"].to_list()[-2:] == [-sgn, sgn]
+
+
+@pytest.mark.parametrize("flip", [False, True], ids=["bear", "bull_mirrored"])
+def test_extreme_protects_until_a_new_swing_confirms_then_normal_rule(flip):
+    # CHoCH at 1.111, lower high 1.116 (SH4), new low 1.100; top (SH3) is 1.1251
+    rows = zig(UP + [1.111, 1.116, 1.100, 1.120])
+    rows = mirror(rows) if flip else rows
+    m = (lambda x: 2.2 - x) if flip else (lambda x: x)
+    prot, det = prot_prices(rows)
+    r, b = run(rows)
+    choch = [e for e in evs(r) if e.type == "choch"]
+    i0 = choch[0].attrs["break_idx"]
+    assert prot[i0] == pytest.approx(m(1.1251))  # extreme right after the CHoCH
+    assert prot[i0 + 1] == pytest.approx(m(1.1251))  # still before any new low is confirmed
+    # after the 1.100 low confirms its origin (the lower high 1.1161) is the protected level, not the old top
+    j = rows.index(min(rows, key=lambda x: x[1]) if not flip else max(rows, key=lambda x: x[0]))
+    assert prot[j + 2] == pytest.approx(m(1.1161))
+    assert (choch[1].type, choch[1].direction) == ("choch", -1 if flip else 1)
+    assert choch[1].price == pytest.approx(m(1.1161)) and not choch[1].attrs["protected_is_extreme"]
