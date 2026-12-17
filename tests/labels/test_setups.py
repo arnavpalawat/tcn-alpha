@@ -202,3 +202,37 @@ def test_htf_misaligned_blocks_s1():
     res = run(long_path(), htf=-1)
     assert res.candidates.height == 0 and res.funnel["s1_rejected:htf"] == 1
     assert run(long_path(), htf=0).candidates.height == 0
+
+
+# ----------------------------------------------------------------------------- warm-up and sweep-group split
+def test_warmup_flag_and_drop():
+    flagged = run(long_path(), warmup_days=90)
+    assert flagged.candidates["warmup"].to_list() == [True]
+    dropped = run(long_path(), warmup_days=90, drop_warmup=True)
+    assert dropped.candidates.height == 0 and dropped.funnel["warmup_dropped"] == 1
+
+
+def test_sweep_group_split_changes_the_s1():
+    swing = run(long_path(), s1_groups=("swing",), s1_swing_scales=("int",), tp_groups=("round",))
+    r = swing.candidates.row(0, named=True)
+    assert r["sweep_group"] == "swing" and r["s1_at"] == dt.datetime(2024, 1, 2, 8, 30, tzinfo=UTC)  # the int swing low
+    assert r["s2_at"] == dt.datetime(2024, 1, 2, 9, 5, tzinfo=UTC)
+    none = run(long_path(), s1_groups=("pd",))
+    assert none.candidates.height == 0 and none.funnel["s1_rejected:group"] >= 4 and none.funnel["s1"] == 0
+
+
+def test_swing_sweeps_need_an_allowed_scale():
+    res = run(long_path(), s1_groups=None)  # swing group allowed, but only the ext scale (none exists here)
+    assert res.funnel["s1_rejected:swing_scale"] >= 1 and res.candidates["sweep_group"].to_list() == ["round"]
+    wide = run(long_path(), s1_groups=None, s1_swing_scales=("int", "ext"))
+    assert wide.funnel["s1"] > res.funnel["s1"]
+    assert run(long_path(), s1_groups=("swing",)).candidates.height == 0  # int-scale swing sweeps are filtered out
+
+
+def test_penetration_and_close_back_filters():
+    assert run(long_path(), s1_min_pen_atr=100.0).funnel["s1_rejected:penetration"] == 1
+    closes_beyond = long_path(sweep_close=-2)
+    assert run(closes_beyond).candidates.height == 1  # S1 uses the breach event, not a delayed class (d-87cd)
+    res = run(closes_beyond, s1_close_back=True)
+    assert res.candidates.height == 0 and res.funnel["s1_rejected:no_close_back"] == 1
+    assert run(long_path(), s1_close_back=True).candidates.height == 1
