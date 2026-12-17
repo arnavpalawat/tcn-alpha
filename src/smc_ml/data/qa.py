@@ -70,8 +70,8 @@ def spikes(p: pl.DataFrame) -> pl.DataFrame:
     """Mid prices far from their local median (centered window: QA only, never a feature)."""
     med = pl.col("mid").rolling_median(window_size=21, center=True)
     sp_med = pl.col("spread_pips").rolling_median(window_size=201, center=True)
-    dev = ((pl.col("mid") - med).abs() / pl.col("pip")).alias("dev_pips")
-    thresh = pl.max_horizontal(pl.lit(SPIKE_MIN_PIPS), SPIKE_SPREAD_MULT * sp_med)
+    dev = ((pl.col("mid") - med).abs() / pl.col("pip")).round(1).alias("dev_pips")
+    thresh = pl.max_horizontal(pl.lit(SPIKE_MIN_PIPS), SPIKE_SPREAD_MULT * sp_med).round(1)
     return (
         p.with_columns(dev, thresh.alias("threshold_pips"))
         .filter(pl.col("dev_pips") > pl.col("threshold_pips"))
