@@ -47,6 +47,7 @@ UP_ID, UP_KNOWN, UP_CHANGES = "event_id", "known_at", "changes"
 SWEEP_TYPE, DISP_TYPE = "sweep_breach", "displacement"
 LEVEL_TYPE_KEYS = ("primary_level_type", "level_type")
 GROUP_KEYS = ("primary_group", "group")
+SOURCE_GROUPS_KEY = "groups"  # merged breach: every source level's group (any sequence)
 PENETRATION_KEYS = ("primary_penetration_atr", "penetration_atr")
 CLASS_KEY = "resolved_class"
 CLASSES = ("wick_sweep", "failed_breakout", "held_breakout")
@@ -353,11 +354,19 @@ def sweep_table(events: pl.DataFrame, updates: pl.DataFrame) -> pl.DataFrame:
     for r, a in zip(sw.iter_rows(named=True), _json_col(sw, EV_ATTRS)):
         lt = first_key(a, LEVEL_TYPE_KEYS, "unknown")
         grp = first_key(a, GROUP_KEYS, PLACEBO if lt == PLACEBO else "unknown")
+        srcs = a.get(SOURCE_GROUPS_KEY)
+        srcs = list(srcs) if isinstance(srcs, (list, tuple)) and len(srcs) else [grp]
+        # a merged breach is placebo only if ALL its sources are; one real source makes it real
+        is_plc = all(g == PLACEBO for g in srcs)
+        if not is_plc and grp == PLACEBO:
+            grp = next(g for g in srcs if g != PLACEBO)
+        elif is_plc:
+            grp = PLACEBO
         pen = first_key(a, PENETRATION_KEYS)
         pen = float(pen) if pen is not None else math.nan
         cls, rat = resolved.get(r[EV_ID], ("unresolved", None))
         rows.append({"event_id": r[EV_ID], "known_at": r[EV_KNOWN], "direction": int(r[EV_DIR]), "level_type": lt, "group": grp,
-                     "penetration_atr": pen, "depth": depth_bucket(pen), "is_placebo": grp == PLACEBO or lt == PLACEBO,
+                     "penetration_atr": pen, "depth": depth_bucket(pen), "is_placebo": is_plc,
                      "resolved_class": cls, "resolved_at": rat})
     out = pl.DataFrame(rows, schema={k: v for k, v in schema.items() if k != "session"})
     return out.with_columns(session_expr("known_at").alias("session"))
@@ -382,7 +391,7 @@ def implied_direction(cls: str, breach_dir: int) -> int:
 def sweep_experiment(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataFrame, cost_fn: CostFn, *,
                      horizons: Sequence[int] = (3, 6, 12), min_n: int = 30, metrics: Sequence[str] = PRIMARY_METRICS,
                      n_boot: int = 2000, seed: int = 0, log_path: Path | None = None,
-                     log: bool = True) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+                     log: bool = True, require_placebo: bool = True) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Returns (rates, observations, comparison).
       rates       : base rates by group, level_type, session, depth, and group x depth (see `sweep_base_rates`)
       observations: forward returns after each RESOLVED sweep, entered at the close of its resolution bar in the
@@ -409,6 +418,9 @@ def sweep_experiment(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataF
         obs = pl.DataFrame()
     rows: list[dict] = []
     if obs.height:
+        if require_placebo and not obs["is_placebo"].any():
+            raise ValueError("sweep comparison has zero placebo observations: build the sweep detector with placebo "
+                             "groups included (see sweep_detector_groups), or pass require_placebo=False")
         for cls in CLASSES:
             c = obs.filter(pl.col("resolved_class") == cls)
             plc = c.filter(pl.col("is_placebo"))
@@ -497,11 +509,27 @@ def displacement_experiment(bars: pl.DataFrame, events: pl.DataFrame, cost_fn: C
 # ---------------------------------------------------------------------------------------------------------------
 # runner, markdown report, real-run entry point
 
+def sweep_detector_groups() -> frozenset[str]:
+    """The sweep detector's default groups PLUS placebo (it excludes placebo by default; this experiment needs it)."""
+    from tcn_alpha.smc.sweep import DEFAULT_GROUPS
+    return frozenset(DEFAULT_GROUPS) | {PLACEBO}
+
+
+def run_detectors(bars: pl.DataFrame, tf: str) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """(events, state_updates) of the displacement and sweep detectors, sweep built with placebo groups included."""
+    from tcn_alpha.smc.core import run_detector
+    from tcn_alpha.smc.displacement import Displacement
+    from tcn_alpha.smc.sweep import SweepDetector
+    d = run_detector(Displacement(tf), bars)
+    w = run_detector(SweepDetector(tf, groups=sweep_detector_groups()), bars)
+    return pl.concat([d.events, w.events]), pl.concat([d.state_updates, w.state_updates])
+
+
 def run_all(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataFrame, cost_fn: CostFn, *,
             horizons: Sequence[int] = (3, 6, 12), n_boot: int = 2000, seed: int = 0, log_path: Path | None = None,
             log: bool = True) -> dict[str, pl.DataFrame]:
     """All three experiments on the SAME arguments: `bars` (bars schema), `events`/`updates` (core event frames from
-    the sweep and displacement detectors, e.g. `smc.suite.run_suite`), and a cost callable. Every compared
+    the sweep and displacement detectors; use `run_detectors`, since the suite sweep excludes placebo), and a cost callable. Every compared
     configuration is appended to the trial log. Returns the report tables."""
     kw = {"n_boot": n_boot, "seed": seed, "log_path": log_path, "log": log}
     _, round_cmp = round_number_experiment(bars, cost_fn, horizons=horizons, **kw)
@@ -580,7 +608,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     from tcn_alpha import config
     from tcn_alpha.backtest.costs import CostModel
     from tcn_alpha.data import splits
-    from tcn_alpha.smc.suite import run_suite
     from tcn_alpha.viz.events import to_utc
     t0, t1 = to_utc(a.start), to_utc(a.end)
     if t0 < splits.SPLIT.dev_start or t1 > splits.SPLIT.dev_end:
@@ -588,9 +615,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     bars = splits.load_bars(a.instrument, a.tf, t0, t1, purpose="development")
     if bars.height == 0:
         raise SystemExit("no bars for the requested window")
-    suite = run_suite(bars, a.tf, ["displacement", "sweep"])
+    events, updates = run_detectors(bars, a.tf)
     cost = model_cost(CostModel.from_data_root(config.data_dir(), a.instrument))
-    res = run_all(bars, suite.events, suite.state_updates, cost, horizons=tuple(a.horizons), n_boot=a.n_boot, seed=a.seed)
+    res = run_all(bars, events, updates, cost, horizons=tuple(a.horizons), n_boot=a.n_boot, seed=a.seed)
     for path in write_reports(res, a.out):
         print(path)
     return 0
