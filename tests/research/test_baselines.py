@@ -77,7 +77,8 @@ def make_world(seed, n_days=60, n_cand=80, drift=0.0, horizon=24, sl_pips=8, tp_
     for j, (i, d) in enumerate(zip(dec, dirs)):
         r = cand(bars, int(i), f"c{j:04d}", int(d), sl_pips, tp_pips, extra={"killzone": str(kz[i])})
         p3 = c[i - 6]
-        near = p3 - 3 * PIP if d == 1 else p3 + 3 * PIP
+        gap = rng.uniform(1, 8) * PIP  # varied zone distance from price
+        near = p3 - gap if d == 1 else p3 + gap
         r.update(s3_at=bars["ts_close"][int(i) - 6], zone_top=near if d == 1 else near + 4 * PIP,
                  zone_bottom=near - 4 * PIP if d == 1 else near)
         rows.append(r)
@@ -168,3 +169,30 @@ def test_random_entries_avoid_real_candidates_and_are_deterministic():
     real_i, plc_i = dec_idx(bars, cands["known_at"]), dec_idx(bars, a["known_at"])
     assert np.abs(plc_i[:, None] - real_i[None, :]).min() > cfg.exclude_bars
     assert plc_i.max() + cfg.horizon <= bars.height - 1  # the whole horizon is visible
+
+
+# ---- placebo zones ------------------------------------------------------------------------------
+def test_placebo_zones_keep_context_height_distances_and_s4_rule():
+    bars, cands = make_world(7, n_days=60, n_cand=50)
+    cfg = bl.BaselineConfig(horizon=24, k_draws=8, seed=3, w2_bars=24)
+    z = bl.placebo_zone_entries(cands, bars, cfg)
+    assert 0 < z.height <= cands.height * 8
+    real = {r["candidate_id"]: r for r in cands.iter_rows(named=True)}
+    pos = {t: i for i, t in enumerate(bars["ts_close"].to_list())}
+    allowed = set(bl.killzone_labels(cands["known_at"]).to_list())
+    for r in z.iter_rows(named=True):
+        o = real[r["real_id"]]
+        assert r["direction"] == o["direction"] and r["s3_at"] == o["s3_at"]  # same setup context and timing
+        assert abs((r["zone_top"] - r["zone_bottom"]) - (o["zone_top"] - o["zone_bottom"])) < 1e-12  # height
+        assert abs(abs(r["entry_ref"] - r["sl"]) - abs(o["entry_ref"] - o["sl"])) < 1e-12
+        assert abs(abs(r["tp"] - r["entry_ref"]) - abs(o["tp"] - o["entry_ref"])) < 1e-12
+        j, i3 = pos[r["known_at"]], pos[r["s3_at"]]
+        assert 1 <= j - i3 <= cfg.w2_bars and r["killzone"] in allowed
+        b = bars.row(j, named=True)  # S4 rule on the executable side, close not through the far edge
+        mid = (b["bid_c"] + b["ask_c"]) / 2
+        if r["direction"] == 1:
+            assert b["ask_l"] <= r["zone_top"] and mid >= r["zone_bottom"]
+        else:
+            assert b["bid_h"] >= r["zone_bottom"] and mid <= r["zone_top"]
+    again = bl.placebo_zone_entries(cands, bars, cfg)
+    assert z.equals(again) and not z.equals(bl.placebo_zone_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=8, seed=4)))

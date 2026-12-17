@@ -259,7 +259,8 @@ def _dt(us: int) -> dt.datetime:
 def _placebo_frame(rows: list[dict]) -> pl.DataFrame:
     schema = {"candidate_id": pl.String, "known_at": UTC_US, "tf": pl.String, "direction": pl.Int64,
               "entry_ref": pl.Float64, "sl": pl.Float64, "tp": pl.Float64, "real_id": pl.String,
-              "draw": pl.Int64, "killzone": pl.String}
+              "draw": pl.Int64, "killzone": pl.String, "s3_at": UTC_US, "zone_top": pl.Float64,
+              "zone_bottom": pl.Float64}
     return pl.DataFrame(rows, schema=schema)
 
 
@@ -269,7 +270,7 @@ def _placebo_row(r: dict, tag: str, k: int, j: int, A: _Arr) -> dict:
     return {"candidate_id": f"{r['candidate_id']}#{tag}{k}", "known_at": _dt(A.close_us[j]), "tf": r["tf"],
             "direction": d, "entry_ref": ref, "sl": ref - d * abs(r["entry_ref"] - r["sl"]),
             "tp": ref + d * abs(r["tp"] - r["entry_ref"]), "real_id": r["candidate_id"], "draw": k,
-            "killzone": str(A.kz[j])}
+            "killzone": str(A.kz[j]), "s3_at": None, "zone_top": None, "zone_bottom": None}
 
 
 def _decision_idx(A: _Arr, known_at: pl.Series) -> np.ndarray:
@@ -309,4 +310,66 @@ def matched_random_entries(real: pl.DataFrame, bars, cfg: BaselineConfig,
                 continue
             for k, j in enumerate(rng.choice(pool, size=cfg.k_draws, replace=pool.size < cfg.k_draws)):
                 rows.append(_placebo_row(r, "r", k, int(j), A))
+    return _placebo_frame(rows)
+
+
+def _first_tap(A: _Arr, s3: int, d: int, top: float, bot: float, allowed: np.ndarray, w2: int, jmax: int):
+    """First bar after `s3` (within w2 bars, <= jmax) that satisfies the S4 rule of labels/setups.py for a
+    zone [bot, top]: executable-side wick enters it, mid close has not gone through the far edge (a close
+    through it ends the setup, also on that bar), and the bar's killzone is allowed."""
+    a, b = s3 + 1, min(s3 + w2, jmax) + 1
+    if b <= a:
+        return None
+    mid = A.mid_c[a:b]
+    through = mid < bot if d > 0 else mid > top
+    stop = int(np.argmax(through)) if through.any() else len(mid)
+    touch = (A.ask_l[a:b] <= top) if d > 0 else (A.bid_h[a:b] >= bot)
+    hit = np.flatnonzero((touch & allowed[a:b])[:stop])
+    return a + int(hit[0]) if hit.size else None
+
+
+def placebo_zone_entries(real: pl.DataFrame, bars, cfg: BaselineConfig) -> pl.DataFrame:
+    """`cfg.k_draws` placebo-zone entries per real candidate (needs s3_at, zone_top, zone_bottom).
+
+    Anchor and timing: the real candidate's own S3 bar, so the sweep / structure-shift context is shared.
+    Height: the real zone height. Distance from price: delta = direction * (mid close at S3 - near edge)
+    is measured for every real candidate; each draw takes a delta at random from the real deltas of the
+    same tf and direction, so the distance distribution is matched while the location is random. The
+    placebo zone is [near - h, near] below price (long) or [near, near + h] above (short). The entry is the
+    first S4-rule tap within `cfg.w2_bars` bars (see `_first_tap`) in an allowed killzone. Draws without a
+    tap yield no placebo (the real candidate always had one, so placebo n is smaller; report it).
+    SL/TP keep the real pip distances from the placebo entry reference."""
+    check_candidates(real)
+    missing = [c for c in ("s3_at", "zone_top", "zone_bottom") if c not in real.columns]
+    if missing:
+        raise ValueError(f"placebo_zone_entries needs columns {missing}")
+    rng = np.random.default_rng(cfg.seed)
+    real = real.sort("known_at", "candidate_id")
+    allowed_names = (set(cfg.allowed_killzones) if cfg.allowed_killzones is not None
+                     else set(killzone_labels(real["known_at"]).to_list()))
+    rows: list[dict] = []
+    for tf in real["tf"].unique(maintain_order=True):
+        A = _arrays(_bars_for(bars, tf))
+        n, allowed = len(A.close_us), np.isin(A.kz, list(allowed_names))
+        sub = real.filter(pl.col("tf") == tf)
+        s3 = np.searchsorted(A.close_us, sub["s3_at"].dt.epoch("us").to_numpy(), side="left")
+        found = s3 < n
+        found[found] = A.close_us[s3[found]] == sub["s3_at"].dt.epoch("us").to_numpy()[found]
+        recs = [r for r, f in zip(sub.iter_rows(named=True), found) if f]
+        s3 = s3[found]
+        deltas: dict[int, list[float]] = {}
+        meta = []
+        for r, i in zip(recs, s3):
+            d, p3 = int(r["direction"]), float(A.mid_c[i])
+            near = r["zone_top"] if d > 0 else r["zone_bottom"]
+            meta.append((p3, r["zone_top"] - r["zone_bottom"]))
+            deltas.setdefault(d, []).append(max(d * (p3 - near), 0.0))
+        for r, i, (p3, h) in zip(recs, s3, meta):
+            d = int(r["direction"])
+            for k, dl in enumerate(rng.choice(np.asarray(deltas[d]), size=cfg.k_draws)):
+                top, bot = (p3 - dl, p3 - dl - h) if d > 0 else (p3 + dl + h, p3 + dl)
+                j = _first_tap(A, int(i), d, top, bot, allowed, cfg.w2_bars, n - 1 - cfg.horizon)
+                if j is not None:
+                    rows.append({**_placebo_row(r, "z", k, j, A), "s3_at": r["s3_at"], "zone_top": top,
+                                 "zone_bottom": bot})
     return _placebo_frame(rows)
