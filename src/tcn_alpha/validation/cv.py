@@ -37,11 +37,18 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import polars as pl
 
 from tcn_alpha.data import splits
 
 ZERO = dt.timedelta(0)
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+
+def _ns(t: dt.datetime) -> int:
+    """UTC epoch nanoseconds of an aware datetime (exact: datetimes have microsecond resolution)."""
+    return ((t - _EPOCH) // dt.timedelta(microseconds=1)) * 1000
 
 
 @dataclass(frozen=True)
@@ -69,7 +76,19 @@ def walk_forward_folds(
     t0: str = "t0",
     t1: str = "t1",
 ) -> Iterator[Fold]:
-    """Yield chronological folds over `events` (columns t0, t1; tz-aware UTC)."""
+    """Yield chronological folds over `events` (columns t0, t1; tz-aware UTC).
+
+    Test window [ts, te) holds events with ts <= t0 < te. Train set (row positions, ascending):
+    - past: t1 < ts (strictly; an event whose t1 == ts overlaps the closed interval and is purged),
+      and, if `train_span` is set, also t0 >= ts - train_span;
+    - future (only if `include_future=True`): t0 >= te + embargo.
+    EMBARGO APPLIES ONLY WITH include_future=True. In pure walk-forward (the default) no training
+    event lies after the test window, so `embargo` has no effect there (it is validated but unused).
+    Events with t1 >= ts that start before te are purged; with include_future, events starting in
+    [te, te + embargo) are embargoed. Folds with an empty test set or < min_train train rows are
+    skipped and do not consume an index. Complexity: O(n log n) setup, then per fold
+    O(log n + train + test) via sorted arrays (not an O(n) Python scan).
+    """
     if test_span <= ZERO or embargo < ZERO or (train_span is not None and train_span <= ZERO):
         raise ValueError("test_span/train_span must be positive and embargo non-negative")
     if include_future and train_span is not None:
@@ -77,24 +96,30 @@ def walk_forward_folds(
     splits.guard(events, purpose, instrument=instrument, token=token, split=split, time_cols=(t0, t1))
     if events.height == 0:
         return
-    starts, ends = events[t0].to_list(), events[t1].to_list()
-    if any(e < s for s, e in zip(starts, ends)):
+    s_ns = events[t0].dt.epoch("ns").to_numpy()  # exact for any time unit; UTC instants
+    e_ns = events[t1].dt.epoch("ns").to_numpy()
+    if bool((e_ns < s_ns).any()):
         raise ValueError("every event needs t1 >= t0")
-    last = max(starts)
-    ts = first_test_start or min(starts) + test_span
+    last = events[t0].max()
+    ts = first_test_start or events[t0].min() + test_span
+    # Sort once; each fold is then O(log n + output) instead of an O(n) scan.
+    by_start, by_end = np.argsort(s_ns, kind="stable"), np.argsort(e_ns, kind="stable")
+    sorted_starts, sorted_ends = s_ns[by_start], e_ns[by_end]
     idx = 0
     while ts <= last:
         te = ts + test_span
-        test = [i for i, s in enumerate(starts) if ts <= s < te]
-        lo = ts - train_span if train_span is not None else None
-        train = [
-            i
-            for i in range(len(starts))
-            if (ends[i] < ts and (lo is None or starts[i] >= lo))  # past, purged
-            or (include_future and starts[i] >= te + embargo)  # future, embargoed (cannot overlap)
-        ]
-        if test and len(train) >= min_train:
-            yield Fold(idx, train, test, ts, te)
+        ts_n, te_n = _ns(ts), _ns(te)
+        a, b = np.searchsorted(sorted_starts, [ts_n, te_n], side="left")
+        test = np.sort(by_start[a:b])  # ts <= start < te
+        past = by_end[: np.searchsorted(sorted_ends, ts_n, side="left")]  # end < ts (purged)
+        if train_span is not None:
+            past = past[s_ns[past] >= _ns(ts - train_span)]
+        parts = [past]
+        if include_future:  # start >= te + embargo; cannot overlap the test window
+            parts.append(by_start[np.searchsorted(sorted_starts, _ns(te + embargo), side="left") :])
+        train = np.sort(np.concatenate(parts))  # past/future are disjoint; keep row order
+        if test.size and train.size >= min_train:
+            yield Fold(idx, train.tolist(), test.tolist(), ts, te)
             idx += 1
         ts = te
 

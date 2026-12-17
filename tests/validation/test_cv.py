@@ -1,4 +1,6 @@
 import datetime as dt
+import random
+import time
 
 import polars as pl
 import pytest
@@ -168,3 +170,93 @@ def test_average_uniqueness_errors():
         cv.average_uniqueness([T0 + 5 * H], [T0 + 6 * H], g)
     with pytest.raises(ValueError):
         cv.average_uniqueness([g[0]], [g[1]], g[::-1])
+
+
+# ---- equivalence with the original O(n)-per-fold algorithm, and scaling ----
+def _reference_folds(events, *, test_span, embargo=cv.ZERO, train_span=None, first_test_start=None,
+                     min_train=1, include_future=False):
+    """Verbatim copy of the pre-optimisation selection logic (the oracle)."""
+    if events.height == 0:
+        return []
+    starts, ends = events["t0"].to_list(), events["t1"].to_list()
+    last = max(starts)
+    ts = first_test_start or min(starts) + test_span
+    out, idx = [], 0
+    while ts <= last:
+        te = ts + test_span
+        test = [i for i, s in enumerate(starts) if ts <= s < te]
+        lo = ts - train_span if train_span is not None else None
+        train = [
+            i for i in range(len(starts))
+            if (ends[i] < ts and (lo is None or starts[i] >= lo))
+            or (include_future and starts[i] >= te + embargo)
+        ]
+        if test and len(train) >= min_train:
+            out.append((idx, train, test, ts, te))
+            idx += 1
+        ts = te
+    return out
+
+
+def _as_tuples(fs):
+    return [(f.index, f.train, f.test, f.test_start, f.test_end) for f in fs]
+
+
+def _random_events(rng, n, grid_hours):
+    # integer-hour grid => many exact ties between t1 / t0 / window boundaries; unsorted rows;
+    # long and zero-length labels; weekend-style gaps.
+    rows = []
+    for _ in range(n):
+        a = rng.randrange(grid_hours)
+        if 40 < a % 168 < 60:
+            a += 20
+        rows.append((a, rng.choice([0, 0, 1, 5, 24, 48, 100, 300])))
+    return ev(rows)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_matches_reference_on_random_overlapping_labels(seed):
+    rng = random.Random(seed)
+    e = _random_events(rng, rng.choice([1, 2, 30, 300]), 24 * 20)
+    kw_sets = [
+        dict(test_span=D),
+        dict(test_span=12 * H, min_train=5),
+        dict(test_span=2 * D, train_span=3 * D),
+        dict(test_span=D, train_span=D, first_test_start=T0 + 5 * D),
+        dict(test_span=D, include_future=True, embargo=dt.timedelta(0)),
+        dict(test_span=D, include_future=True, embargo=6 * H),
+        dict(test_span=D, include_future=True, embargo=D, min_train=3, first_test_start=T0 + D),
+        dict(test_span=6 * H, embargo=2 * D),  # embargo ignored without include_future
+    ]
+    for kw in kw_sets:
+        assert _as_tuples(folds(e, **kw)) == _reference_folds(e, **kw), kw
+
+
+def test_matches_reference_edge_cases_ties_and_empty():
+    # t1 == test start is purged (strict <); t0 == te is in the next test window; t0 == te+embargo kept.
+    e = ev([(0, 24), (0, 23), (24, 0), (48, 0), (47, 1), (72, 5), (96, 0)])
+    for kw in (
+        dict(test_span=D, first_test_start=T0 + D),
+        dict(test_span=D, first_test_start=T0 + D, include_future=True, embargo=D),
+        dict(test_span=D, first_test_start=T0 + D, include_future=True),
+        dict(test_span=D, first_test_start=T0 + 10 * D),  # beyond last t0: no folds
+        dict(test_span=H, first_test_start=T0 + 100 * H, min_train=99),  # no fold survives min_train
+    ):
+        assert _as_tuples(folds(e, **kw)) == _reference_folds(e, **kw), kw
+    f = folds(e, test_span=D, first_test_start=T0 + D)[0]
+    assert 0 not in f.train and 1 in f.train  # t1 == ts purged, t1 == ts - 1h kept
+    assert folds(ev([]), test_span=D) == []
+    assert folds(ev([(0, 1)]), test_span=D) == []  # single event: ts = t0 + span > last
+
+
+def test_scales_to_many_events_and_folds():
+    n = 200_000
+    t0 = [T0 + dt.timedelta(minutes=5 * i) for i in range(n)]
+    e = pl.DataFrame({"t0": t0, "t1": [t + dt.timedelta(hours=3) for t in t0]})
+    span = dt.timedelta(minutes=5 * n) / 50
+    t = time.perf_counter()
+    fs = list(cv.walk_forward_folds(e, test_span=span, split=S, include_future=True,
+                                    embargo=H, first_test_start=T0 + span))
+    dt_s = time.perf_counter() - t
+    assert len(fs) >= 45
+    assert dt_s < 10, dt_s  # old scan took tens of seconds here
