@@ -44,6 +44,21 @@ git worktree add ../smc-ml-<slug> -b feat/<slug> main
 - Stay inside your claimed paths. If you need to change something outside them, especially a
   contract, message the owner first and don't edit their files.
 
+**3a. Commit small, commit often (enforced)**
+
+Commit each small, coherent unit (one feature, fix, or refactor step) as soon as it works and its
+tests pass. Don't let work pile up. Hooks enforce this:
+
+| Hook | Blocks when… |
+|---|---|
+| git `pre-commit` | committing on `main`/`master` · no claim for this branch · staged files fall in **another agent's** claim · commit > **300 changed lines** or > **12 files** (lockfiles/binaries excluded) · brain over budget |
+| Claude Code `Stop` | you'd end a turn with uncommitted work that's over the size limit, unclaimed, or on `main` |
+
+- Staging files outside your own claim only warns. Widen your claim if it's intentional.
+- If a commit genuinely can't be split (generated fixture, vendored file), use
+  `BRAIN_BIG_COMMIT="<reason>" git commit …`. Limits: `BRAIN_MAX_LINES`, `BRAIN_MAX_FILES`.
+- `BRAIN_SKIP=1` bypasses every check. It's for humans only, never agents.
+
 **4. Communicate through the brain**
 | When | Command |
 |---|---|

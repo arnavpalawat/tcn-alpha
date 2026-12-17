@@ -31,6 +31,13 @@ MSG_MAX_DAYS = 14
 DONE_KEEP, DONE_MAX_DAYS = 15, 14
 DECISIONS_KEEP = 25
 
+# Small-commit discipline (enforced by pre-commit and the Claude Code Stop hook).
+MAX_COMMIT_LINES = int(os.environ.get("BRAIN_MAX_LINES", "300"))
+MAX_COMMIT_FILES = int(os.environ.get("BRAIN_MAX_FILES", "12"))
+PROTECTED_BRANCHES = {"main", "master"}
+SIZE_EXEMPT = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|"
+                         r"uv\.lock|Cargo\.lock|Pipfile\.lock|go\.sum)$")
+
 SECTIONS = ["Snapshot", "Contracts", "Active Work", "Messages", "Decisions", "Recently Done"]
 ITEM_RE = re.compile(r"^- \[([a-z])-([0-9a-f]{4,})\] (\S+)")
 SEP = " · "
@@ -502,6 +509,61 @@ def cmd_status(a):
 
 
 # ---------------------------------------------------------------- hooks
+def diff_stats(*diff_args: str) -> tuple[list[str], int]:
+    """(paths, changed lines) for a git diff; binaries and lockfiles don't count toward lines."""
+    paths, lines = [], 0
+    out = git("diff", "--numstat", "--no-renames", *diff_args, check=False)
+    for row in out.splitlines():
+        added, deleted, path = row.split("\t", 2)
+        if SIZE_EXEMPT.search(path):
+            continue
+        paths.append(path)
+        if added != "-":
+            lines += int(added) + int(deleted)
+    return paths, lines
+
+
+def uncommitted_stats() -> tuple[list[str], int] | None:
+    """Tracked changes vs HEAD plus untracked files. None if HEAD is unborn."""
+    if not git_ok("rev-parse", "--verify", "--quiet", "HEAD"):
+        return None
+    paths, lines = diff_stats("HEAD")
+    root = Path(git("rev-parse", "--show-toplevel"))
+    for p in git("ls-files", "--others", "--exclude-standard", check=False).splitlines():
+        if SIZE_EXEMPT.search(p):
+            continue
+        paths.append(p)
+        f = root / p
+        try:
+            if f.is_file() and f.stat().st_size < 2_000_000:
+                data = f.read_bytes()
+                if b"\0" not in data[:8000]:
+                    lines += data.count(b"\n")
+        except OSError:
+            pass
+    return paths, lines
+
+
+def claims_for_branch(doc: Doc, branch: str) -> list[str]:
+    return [l for l in doc.items("Active Work") if claim_fields(l)["branch"] == branch]
+
+
+def in_scope(path: str, files: list[str]) -> bool:
+    return not files or any(overlaps(path, f) for f in files)
+
+
+def hook_cwd() -> None:
+    if os.environ.get("CLAUDE_PROJECT_DIR"):
+        os.chdir(os.environ["CLAUDE_PROJECT_DIR"])
+
+
+def size_problem(paths: list[str], lines: int) -> str | None:
+    if lines > MAX_COMMIT_LINES or len(paths) > MAX_COMMIT_FILES:
+        return (f"{lines} changed lines across {len(paths)} files "
+                f"(limit {MAX_COMMIT_LINES} lines / {MAX_COMMIT_FILES} files)")
+    return None
+
+
 def cmd_hook_session_start(a):
     d = find_brain_dir()
     if d is None or not (d / "BRAIN.md").exists():
@@ -521,10 +583,30 @@ def cmd_hook_stop(a):
         payload = {}
     if payload.get("stop_hook_active"):
         return  # already blocked once this turn; don't loop
+    hook_cwd()
     d = find_brain_dir()
     if d is None or not (d / "BRAIN.md").exists():
         return
-    if Doc((d / "BRAIN.md").read_text()).line_count() <= BUDGET:
+    doc = Doc((d / "BRAIN.md").read_text())
+    branch = current_branch()
+    stats = uncommitted_stats() if branch != BRANCH else None
+    if stats and stats[0]:
+        paths, lines = stats
+        problems = []
+        if branch in PROTECTED_BRANCHES:
+            problems.append(f"You have uncommitted changes on `{branch}`. Agents never work on "
+                            f"{branch}: move them to a feature branch/worktree.")
+        elif not claims_for_branch(doc, branch):
+            problems.append(f"Uncommitted work on `{branch}` but no claim in the brain. Run "
+                            "`scripts/brain claim \"<task>\" --files <paths> --agent <you>` now.")
+        big = size_problem(paths, lines)
+        if big:
+            problems.append(f"Uncommitted work is too big to be one small commit: {big}. Commit "
+                            "the finished, coherent pieces now (one feature per commit).")
+        if problems:
+            print("[brain] " + "\n[brain] ".join(problems), file=sys.stderr)
+            raise SystemExit(2)
+    if doc.line_count() <= BUDGET:
         return
     with transaction("auto-compact") as (doc, archived):
         mechanical_compact(doc, archived)
@@ -535,10 +617,48 @@ def cmd_hook_stop(a):
 
 
 def cmd_hook_precommit(a):
+    branch = current_branch()
+    if branch == BRANCH:
+        return
+    def block(msg):
+        print(f"brain pre-commit: {msg}\n(bypass once with BRAIN_SKIP=1 git commit ...)",
+              file=sys.stderr)
+        raise SystemExit(1)
+    if branch in PROTECTED_BRANCHES:
+        block(f"no direct commits on `{branch}`. Work on a feature branch:\n"
+              f"  git worktree add ../{main_root().name}-<slug> -b feat/<slug> {branch}")
     d = find_brain_dir()
     if d is None or not (d / "BRAIN.md").exists():
-        return
-    if Doc((d / "BRAIN.md").read_text()).line_count() <= BUDGET:
+        block("brain not initialized in this clone. Run: scripts/brain init")
+    doc = Doc((d / "BRAIN.md").read_text())
+    mine = claims_for_branch(doc, branch)
+    if not mine:
+        block(f"no active claim for branch `{branch}`. Claim your work first:\n"
+              "  scripts/brain claim \"<task>\" --files <paths> --agent <you>")
+    paths, lines = diff_stats("--cached")
+    my_agents = {claim_fields(l)["agent"] for l in mine}
+    collisions = []
+    for line in doc.items("Active Work"):
+        f = claim_fields(line)
+        if f["branch"] == branch or f["agent"] in my_agents:
+            continue
+        hit = [p for p in paths if in_scope(p, f["files"])]
+        if hit:
+            collisions.append(f"  {', '.join(hit[:5])}  ← claimed by {line}")
+    if collisions:
+        block("staged files are claimed by another agent. Message them first "
+              "(`scripts/brain msg --to <agent> ...`):\n" + "\n".join(collisions))
+    my_files = [x for l in mine for x in claim_fields(l)["files"]]
+    outside = [p for p in paths if my_files and not in_scope(p, my_files)]
+    if outside:
+        print(f"brain pre-commit: warning: outside your claimed paths: {', '.join(outside[:8])}. "
+              "Widen your claim if this is intended.", file=sys.stderr)
+    big = size_problem(paths, lines)
+    if big and not os.environ.get("BRAIN_BIG_COMMIT"):
+        block(f"commit too big: {big}. Split it into small feature commits "
+              "(git restore --staged <paths>; commit pieces). If it truly can't be split, "
+              "re-run with BRAIN_BIG_COMMIT=\"<reason>\".")
+    if doc.line_count() <= BUDGET:
         return
     with transaction("auto-compact") as (doc, archived):
         mechanical_compact(doc, archived)

@@ -22,14 +22,30 @@ class BrainTest(unittest.TestCase):
         self.repo = self.tmp / "proj"
         (self.repo / "scripts").mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts" / "brain")
+        shutil.copytree(SCRIPT.parent.parent / ".githooks", self.repo / ".githooks")
         self.env = {**os.environ, **GIT_ENV}
-        self.env.pop("BRAIN_AGENT", None)
-        self.env.pop("BRAIN_DIR", None)
+        for k in ("BRAIN_AGENT", "BRAIN_DIR", "BRAIN_SKIP", "BRAIN_BIG_COMMIT", "CLAUDE_PROJECT_DIR"):
+            self.env.pop(k, None)
         self.sh("git", "init", "-q", "-b", "main")
         self.sh("git", "add", "-A")
-        self.sh("git", "commit", "-qm", "init")
-        self.brain("init")
+        self.sh("git", "commit", "-qm", "init")  # hooks not active yet
+        self.brain("init")  # enables core.hooksPath=.githooks
         self.bdir = self.tmp / "proj-brain"
+
+    def feature(self, name="feat/x", agent="a1", files=("src",)):
+        """Feature worktree with a claim; returns its path."""
+        wt = self.tmp / name.replace("/", "-")
+        self.sh("git", "worktree", "add", "-q", str(wt), "-b", name)
+        args = ["claim", f"work on {name}", "--agent", agent]
+        if files:
+            args += ["--files", *files]
+        self.sh(str(wt / "scripts" / "brain"), *args, cwd=wt)
+        return wt
+
+    def write(self, wt, rel, n_lines):
+        p = wt / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("".join(f"line {i}\n" for i in range(n_lines)))
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -179,17 +195,107 @@ class BrainTest(unittest.TestCase):
         self.assertIn("[brain]", out)
         self.assertIn("## Active Work", out)
 
-    def test_precommit_hook_blocks_when_over_budget(self):
-        hooks = self.repo / ".githooks"
-        hooks.mkdir()
-        shutil.copy(SCRIPT.parent.parent / ".githooks" / "pre-commit", hooks / "pre-commit")
-        self.sh("git", "config", "core.hooksPath", ".githooks")
-        self.brain("replace-section", "Snapshot", input="".join(f"- f{i}\n" for i in range(300)))
-        (self.repo / "x.txt").write_text("x")
+    # ---------------------------------------------------------- commit discipline
+    def test_precommit_blocks_main(self):
+        (self.repo / "x.txt").write_text("x\n")
         self.sh("git", "add", "x.txt")
-        self.assertNotEqual(self.sh("git", "commit", "-qm", "x", check=False).returncode, 0)
+        r = self.sh("git", "commit", "-qm", "x", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no direct commits on `main`", r.stderr)
         self.sh("git", "commit", "-qm", "x", env={"BRAIN_SKIP": "1"})
 
+    def test_precommit_requires_claim(self):
+        wt = self.tmp / "unclaimed"
+        self.sh("git", "worktree", "add", "-q", str(wt), "-b", "feat/unclaimed")
+        self.write(wt, "src/a.py", 3)
+        self.sh("git", "add", "-A", cwd=wt)
+        r = self.sh("git", "commit", "-qm", "a", cwd=wt, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no active claim", r.stderr)
+
+    def test_commit_dash_a_uses_temp_index(self):
+        wt = self.feature()
+        self.write(wt, "src/a.py", 1)
+        self.sh("git", "add", "-A", cwd=wt)
+        self.sh("git", "commit", "-qm", "a", cwd=wt)
+        self.write(wt, "src/a.py", 400)  # unstaged modification; `commit -a` stages it via temp index
+        r = self.sh("git", "commit", "-qam", "big", cwd=wt, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("commit too big", r.stderr)
+
+    def test_big_commit_blocked_unless_reasoned(self):
+        wt = self.feature()
+        self.write(wt, "src/big.py", 400)
+        self.sh("git", "add", "-A", cwd=wt)
+        r = self.sh("git", "commit", "-qm", "big", cwd=wt, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("commit too big", r.stderr)
+        self.sh("git", "commit", "-qm", "big", cwd=wt, env={"BRAIN_BIG_COMMIT": "generated fixture"})
+
+    def test_too_many_files_blocked_but_lockfiles_exempt(self):
+        wt = self.feature()
+        for i in range(13):
+            self.write(wt, f"src/f{i}.py", 1)
+        self.sh("git", "add", "-A", cwd=wt)
+        self.assertNotEqual(self.sh("git", "commit", "-qm", "many", cwd=wt, check=False).returncode, 0)
+        self.sh("git", "reset", "-q", cwd=wt)
+        self.write(wt, "src/uv.lock", 5000)
+        self.sh("git", "add", "src/uv.lock", "src/f0.py", cwd=wt)
+        self.sh("git", "commit", "-qm", "lock", cwd=wt)
+
+    def test_commit_into_other_agents_claim_blocked(self):
+        self.feature("feat/a", "a1", ("src/data",))
+        wt = self.feature("feat/b", "a2", ("src/model",))
+        self.write(wt, "src/data/x.py", 2)
+        self.sh("git", "add", "-A", cwd=wt)
+        r = self.sh("git", "commit", "-qm", "x", cwd=wt, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("claimed by another agent", r.stderr)
+        self.assertIn("@a1", r.stderr)
+
+    def test_outside_own_claim_warns_only(self):
+        wt = self.feature(files=("src",))
+        self.write(wt, "docs/n.md", 2)
+        self.sh("git", "add", "-A", cwd=wt)
+        r = self.sh("git", "commit", "-qm", "docs", cwd=wt)
+        self.assertIn("outside your claimed paths", r.stderr)
+
+    def test_stop_hook_forces_small_commits_and_claims(self):
+        stop = lambda wt: self.sh(str(wt / "scripts" / "brain"), "hook-stop", cwd=wt,
+                                  input="{}", check=False)
+        wt = self.feature()
+        self.assertEqual(stop(wt).returncode, 0)  # clean tree
+        self.write(wt, "src/a.py", 50)
+        self.assertEqual(stop(wt).returncode, 0)  # small uncommitted work is fine
+        self.write(wt, "src/b.py", 400)
+        r = stop(wt)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("too big", r.stderr)
+        # CLAUDE_PROJECT_DIR is honored
+        r = self.sh(str(self.repo / "scripts" / "brain"), "hook-stop", input="{}", check=False,
+                    env={"CLAUDE_PROJECT_DIR": str(wt)})
+        self.assertEqual(r.returncode, 2)
+        # dirty but unclaimed
+        wt2 = self.tmp / "unclaimed"
+        self.sh("git", "worktree", "add", "-q", str(wt2), "-b", "feat/unclaimed")
+        self.write(wt2, "z.py", 1)
+        r = stop(wt2)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no claim", r.stderr)
+        # dirty main
+        self.write(self.repo, "m.py", 1)
+        r = stop(self.repo)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("never work on main", r.stderr)
+
+    def test_precommit_blocks_when_brain_over_budget(self):
+        wt = self.feature()
+        self.brain("replace-section", "Snapshot", input="".join(f"- f{i}\n" for i in range(300)))
+        self.write(wt, "src/x.py", 1)
+        self.sh("git", "add", "-A", cwd=wt)
+        r = self.sh("git", "commit", "-qm", "x", cwd=wt, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("budget", r.stderr)
 
 if __name__ == "__main__":
     unittest.main()
