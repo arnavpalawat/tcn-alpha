@@ -68,3 +68,37 @@ def render(instrument: str, granularity: str, summ: pl.DataFrame, gaps: list, sp
         f"**DST self-test:** expected lag -60 min. Failing years: {bad_dst or 'none'}.\n\n"
         f"## By year\n\n{_table(summ)}\n## Longest gaps\n\n{_table(g)}\n## Largest spikes\n\n{_table(s)}"
     )
+
+
+def news_check(root: Path, instrument: str, granularity: str = "S5", weak_ratio: float = 1.5) -> pl.DataFrame:
+    """Market reaction at every listed event time. Real releases show a jump in activity at
+    their time; events with ratio < weak_ratio are listed for human review (possible wrong
+    date/time, or simply a non-event). Nothing is changed automatically."""
+    from tcn_alpha.data import news
+
+    ev = news.load_events()
+    rows = []
+    for year in sorted(ev["ts"].dt.year().unique().to_list()):
+        s5 = candles.load(root, instrument, granularity, dt.date(year, 1, 1), dt.date(year + 1, 1, 1))
+        if s5.height == 0:
+            continue
+        ey = ev.filter(pl.col("ts").dt.year() == year)
+        r = news.event_response(s5, ey["ts"].to_list())
+        rows.append(ey.select("ts", "event", "scheduled", "time_source").with_columns(r["ratio"]))
+    out = pl.concat(rows) if rows else pl.DataFrame()
+    if out.height:
+        summ = out.group_by("event").agg(
+            pl.len().alias("events"), pl.col("ratio").median().round(1).alias("median_ratio"),
+            (pl.col("ratio") < weak_ratio).sum().alias("weak"), pl.col("ratio").is_null().sum().alias("no_data"),
+        ).sort("event")
+        weak = out.filter(pl.col("ratio") < weak_ratio).sort("ratio")
+        qa_dir = root / "qa"
+        qa_dir.mkdir(parents=True, exist_ok=True)
+        out.write_parquet(qa_dir / f"news_{instrument}_reaction.parquet")
+        (qa_dir / f"news_{instrument}.md").write_text(
+            f"# News schedule check — {instrument} reaction at listed times\n\n"
+            f"ratio = activity in the 2 min after the listed time ÷ rate in the 30 min before. "
+            f"Weak (< {weak_ratio}) rows are for review, not deletion.\n\n## By event\n\n{_table(summ)}\n"
+            f"## Weakest reactions\n\n{_table(weak.head(40))}"
+        )
+    return out

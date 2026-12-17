@@ -85,6 +85,9 @@ def cmd_qa(args) -> int:
     for inst in args.instruments.split(","):
         summ = qa_report.run(data_dir(), inst, _years(args), args.gran)
         log(f"{inst}: QA over {summ.height} years -> {data_dir() / 'qa' / f'{inst}_{args.gran}.md'}")
+    if "EUR_USD" in args.instruments.split(","):
+        n = qa_report.news_check(data_dir(), "EUR_USD", args.gran).height
+        log(f"news schedule check over {n} events -> {data_dir() / 'qa' / 'news_EUR_USD.md'}")
     return 0
 
 

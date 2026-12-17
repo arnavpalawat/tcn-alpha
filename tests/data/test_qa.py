@@ -92,3 +92,28 @@ def test_daily_counts_drops_days_cut_by_range():
     times = every(dt.datetime(2010, 1, 5, 12, tzinfo=UTC), 60) + every(dt.datetime(2010, 1, 6, 12, tzinfo=UTC), 60)
     d = qa.daily_counts(qa.prepare(frame(times), "EUR_USD"), end=dt.datetime(2010, 1, 6, 12, 30, tzinfo=UTC))
     assert d["trading_date"].to_list() == [dt.date(2010, 1, 5)]
+
+
+def test_news_check_flags_event_without_reaction(tmp_path, monkeypatch):
+    from tcn_alpha.data import news, qa_report
+
+    t_real = dt.datetime(2010, 1, 8, 13, 30, tzinfo=UTC)   # NFP 08:30 EST, market reacts
+    t_fake = dt.datetime(2010, 1, 15, 13, 30, tzinfo=UTC)  # listed event, no reaction
+    times, mids, m = [], [], 1.43
+    for base in (t_real, t_fake):
+        for i in range(-400, 100):
+            t = base + dt.timedelta(seconds=5 * i)
+            hot = base == t_real and 0 <= i < 24
+            m += (0.0008 if hot else 0.00001) * (1 if i % 2 else -1)
+            times.append(t)
+            mids.append(m)
+    s5 = frame(times, mids)
+    monkeypatch.setattr(qa_report.candles, "load", lambda root, inst, g, lo, hi: s5.filter(
+        (pl.col("ts").dt.date() >= lo) & (pl.col("ts").dt.date() < hi)))
+    ev = pl.DataFrame({"ts": [t_real, t_fake], "event": ["NFP", "CPI"], "scheduled": [True, True],
+                       "time_source": ["official", "official"]}).with_columns(pl.col("ts").cast(pl.Datetime("us", "UTC")))
+    monkeypatch.setattr(news, "load_events", lambda: ev)
+    out = qa_report.news_check(tmp_path, "EUR_USD")
+    by = dict(zip(out["event"].to_list(), out["ratio"].to_list()))
+    assert by["NFP"] > 10 and by["CPI"] < 1.5
+    assert "CPI" in (tmp_path / "qa" / "news_EUR_USD.md").read_text()
