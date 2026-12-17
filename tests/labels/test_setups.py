@@ -1,9 +1,77 @@
+"""Hand-built synthetic bars -> exactly one long (and its mirror short) setup, the negative cases, slices, causality.
+
+Prices in the helpers are PIPS above 1.1000 (so the round level 1.1000 is p=0 and 1.1050 is p=50). The short path is
+the exact mirror p -> 50 - p, so it sweeps the round 1.1050 above, targets the round 1.1000 below, and uses the
+same clock. HTF structure (S0) is a pure feature read, so tests stub that one column on a real `run_inputs`
+result; every other stage runs on the real detectors.
+"""
+
+import datetime as dt
+
+import polars as pl
 import pytest
 
-from tcn_alpha.labels.setups import SetupParams, run_inputs
-from tcn_alpha.smc.testing import random_bars
+from tcn_alpha.labels.setups import DROP_REASONS, SetupParams, generate_setups, generate_setups_ex, run_inputs
+from tcn_alpha.smc.testing import make_bars, random_bars
+
+UTC = dt.timezone.utc
+START = dt.datetime(2024, 1, 2, 5, 0, tzinfo=UTC)  # 00:00 NY; S1 at 08:50 UTC (London KZ), S4 at 09:45 UTC
+HTF = "htf_H1_int_state"
+FAST = dict(s1_groups=("round",), tp_groups=("round",), warmup_days=0)  # one level group, so exactly one S1
 
 
+def seg(closes, o, wick=0.5):
+    out = []
+    for c in closes:
+        out.append((o, max(o, c) + wick, min(o, c) - wick, c))
+        o = c
+    return out
+
+
+def long_path(sweep_close=1, rally=(7, 14, 21)):
+    p = seg([35.5, 34.5] * 10, 35)  # 0-19 ATR seed
+    p += seg([33, 31, 29, 27, 25, 23], 34.5)  # 20-25 down leg
+    p += seg([24, 25, 26, 25, 24], 23)  # 26-30
+    p += seg([22, 20, 18, 16, 14, 12], 24)  # 31-36 breaks the swing low -> bear state
+    p += seg([13, 14, 15, 14, 13], 12)  # 37-41 (swing high ~15.5 is the protected level)
+    p += seg([10, 8, 5, 2], 13)  # 42-45
+    p += [(2, 2.5, -4, sweep_close)]  # 46 sweeps the round 1.1000 (wick), closes back above it
+    p += seg(list(rally), sweep_close)  # 47-49 displacement; 49 closes above 15.5 = CHoCH_bull
+    p += seg([20, 18, 15, 12, 9, 6, 3, 1], rally[-1])  # 50-57 pull back into the OB (top 2.5): touch at idx 57
+    p += seg([5, 8, 10], 1)
+    return p
+
+
+def mirror(path):
+    return [(50 - o, 50 - l, 50 - h, 50 - c) for o, h, l, c in path]
+
+
+def bars_of(path, start=START):
+    return make_bars([tuple(1.1 + x * 1e-4 for x in b) for b in path], start=start)
+
+
+def suite(bars, htf=1, news=None):
+    r = run_inputs(bars, "M5", news)
+    r.features = r.features.with_columns(pl.lit(htf).cast(pl.Int64).alias(HTF))
+    return r
+
+
+def run(path, htf=1, start=START, news=None, **kw):
+    b = bars_of(path, start)
+    return generate_setups_ex(b, "M5", SetupParams(**{**FAST, **kw}), suite=suite(b, htf, news))
+
+
+@pytest.fixture(scope="module")
+def long_res():
+    return run(long_path())
+
+
+@pytest.fixture(scope="module")
+def short_res():
+    return run(mirror(long_path()), htf=-1)
+
+
+# ----------------------------------------------------------------------------- params
 def test_params_roundtrip_and_validation():
     p = SetupParams(W1=8, s1_groups=("round", "pd"))
     d = p.as_dict()
@@ -15,8 +83,60 @@ def test_params_roundtrip_and_validation():
 
 
 def test_run_inputs_has_every_detector_and_session_features():
-    bars = random_bars(120, seed=1)
-    res = run_inputs(bars, "M5")
-    assert res.features.height == bars.height
-    assert {"htf_H1_int_state", "sess_kz_london", "sess_in_rollover"} <= set(res.features.columns)
-    assert res.events.height > 0
+    res = run_inputs(random_bars(120, seed=1), "M5")
+    assert res.features.height == 120 and res.events.height > 0
+    assert {HTF, "sess_kz_london", "sess_in_rollover"} <= set(res.features.columns)
+
+
+# ----------------------------------------------------------------------------- the two positive cases
+def test_exactly_one_long(long_res):
+    df = long_res.candidates
+    assert df.height == 1 and long_res.drops == {}
+    r = df.row(0, named=True)
+    ts = lambda hm: dt.datetime(2024, 1, 2, int(hm[:2]), int(hm[3:]), tzinfo=UTC)
+    assert r["direction"] == 1 and r["tf"] == "M5" and r["sweep_group"] == "round" and r["killzone"] == "london"
+    assert (r["s1_at"], r["s2_at"], r["s3_at"], r["s4_at"]) == (ts("08:50"), ts("09:05"), ts("09:10"), ts("09:45"))
+    assert r["s0_at"] == START and r["known_at"] == r["s4_at"]
+    assert r["s1_event_id"].startswith("swp:M5:reg:M5:round") and r["s2_event_id"].startswith("structure:M5:int:choch")
+    assert r["zone_type"] == "ob" and r["s3_event_id"].startswith("ob:M5:int:")
+    assert r["zone_top"] == pytest.approx(1.10025) and r["zone_bottom"] == pytest.approx(1.0996)  # the sweep candle
+    assert r["entry_ref"] == pytest.approx(1.1001)  # mid close at S4
+    assert r["sl"] == pytest.approx(1.0996 - 1e-4)  # sweep extreme (mid low) minus 1 pip buffer
+    assert r["tp"] == pytest.approx(1.1050)  # nearest unswept BSL round level
+    assert r["rr"] == pytest.approx((1.1050 - 1.1001) / (1.1001 - 1.0995))
+    assert r["warmup"] is False
+
+
+def test_exactly_one_short_is_the_mirror(long_res, short_res):
+    a, b = long_res.candidates.row(0, named=True), short_res.candidates.row(0, named=True)
+    assert b["direction"] == -1 and short_res.candidates.height == 1
+    for k in ("s0_at", "s1_at", "s2_at", "s3_at", "s4_at", "known_at", "zone_type", "killzone", "sweep_group"):
+        assert a[k] == b[k], k
+    assert b["entry_ref"] == pytest.approx(1.1050 - (a["entry_ref"] - 1.1000))
+    assert b["sl"] == pytest.approx(1.1050 - (a["sl"] - 1.1000)) and b["tp"] == pytest.approx(1.1000)
+    assert b["zone_top"] == pytest.approx(1.1050 - (a["zone_bottom"] - 1.1000))
+    assert b["rr"] == pytest.approx(a["rr"]) and b["s2_event_id"].startswith("structure:M5:int:choch")
+
+
+def test_output_contract(long_res):
+    df = long_res.candidates
+    assert df.columns == ["candidate_id", "known_at", "tf", "direction", "entry_ref", "sl", "tp", "s0_at", "s1_at", "s2_at",
+                          "s3_at", "s4_at", "s1_event_id", "s2_event_id", "s3_event_id", "zone_top", "zone_bottom",
+                          "zone_type", "sweep_group", "killzone", "rr", "slice_crt", "slice_silver_bullet",
+                          "slice_2022_model", "slice_unicorn", "slice_amd", "warmup"]
+    assert df.schema["known_at"] == pl.Datetime("us", "UTC") and df.schema["direction"] == pl.Int8
+    again = run(long_path()).candidates
+    assert again["candidate_id"].to_list() == df["candidate_id"].to_list()  # deterministic
+
+
+def test_stage_order_and_known_at_is_s4(long_res, short_res):
+    for df in (long_res.candidates, short_res.candidates):
+        r = df.row(0, named=True)
+        assert r["s0_at"] <= r["s1_at"] < r["s2_at"] <= r["s3_at"] < r["s4_at"] == r["known_at"]
+
+
+def test_generate_setups_returns_the_frame_and_funnel_counts(long_res):
+    b = bars_of(long_path())
+    assert generate_setups(b, "M5", SetupParams(**FAST), suite=suite(b)).equals(long_res.candidates)
+    assert long_res.funnel["s1"] == 1 and long_res.funnel["s2"] == 1 and long_res.funnel["s3"] == 1
+    assert long_res.funnel["candidates"] == 1 and long_res.funnel["s1:round"] == 1

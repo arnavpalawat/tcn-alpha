@@ -311,3 +311,124 @@ class _Gen:
             else:
                 self.funnel["s3_no_zone"] += 1
         self.forming = keep
+
+    def _s4(self, i: int) -> None:
+        p, c = self.p, self.col
+        keep = []
+        for st in self.active:
+            if i <= st.s3_idx:  # S4 is strictly after S3 (also covers a setup finalized on this very bar)
+                keep.append(st)
+                continue
+            top, bot, _, _ = st.zone
+            if i - st.s3_idx > p.W2:
+                self.funnel["s4_expired"] += 1
+                continue
+            if (c["mid_c"][i] < bot) if st.d > 0 else (c["mid_c"][i] > top):  # close through the far edge (d-0702)
+                self.funnel["s4_invalidated"] += 1
+                continue
+            touch = (c["ask_l"][i] <= top) if st.d > 0 else (c["bid_h"][i] >= bot)  # executable side (d-e3d1)
+            gate = None
+            if touch:
+                if self.kz[i] not in p.killzones:
+                    gate = "killzone"
+                elif p.block_news and self.blackout[i] == 1:
+                    gate = "news_blackout"
+                elif p.block_rollover and self.rollover[i] == 1:
+                    gate = "rollover"
+            if touch and gate is None:
+                self._emit(st, i)
+                continue
+            if gate:
+                self.funnel[f"s4_touch_gated:{gate}"] += 1
+            keep.append(st)
+        self.active = keep
+
+    # ---- candidate
+    def _emit(self, st: _Setup, i: int) -> None:
+        p, d = self.p, st.d
+        top, bot, ztype, s3_id = st.zone
+        entry = self.col["mid_c"][i]
+        buf = p.sl_buffer_pips * p.pip
+        far = bot if d > 0 else top
+        base = {"sweep": st.extreme, "zone": far, "widest": min(st.extreme, far) if d > 0 else max(st.extreme, far)}[p.sl_mode]
+        sl = base - d * buf
+        side = "BSL" if d > 0 else "SSL"
+        opp = [v.price for v in self.lv.values() if v.side == side and v.swept_at is None and v.group != "placebo"
+               and (p.tp_groups is None or v.group in p.tp_groups) and (v.price - entry) * d > 0]
+        tp = (min(opp) if d > 0 else max(opp)) if opp else None
+        reason = None
+        if (entry - sl) * d <= 0:
+            reason = "sl_wrong_side"
+        elif tp is None:
+            reason = "tp_no_level"
+        else:
+            rr = abs(tp - entry) / abs(entry - sl)
+            reason = "rr_nonpositive" if rr <= 0 else ("rr_below_min" if rr < p.min_rr else None)
+        if reason:
+            self.drops[reason] += 1
+            return
+        warm = self.ts[i] < self.ts[0] + dt.timedelta(days=p.warmup_days)
+        if warm and p.drop_warmup:
+            self.funnel["warmup_dropped"] += 1
+            return
+        s1, ts = st.s1, self.ts[i]
+        key = "|".join(("cand", str(d), s1.eid, st.s2_id, s3_id, ts.isoformat()))
+        row = {
+            "candidate_id": "cand-" + hashlib.sha1(key.encode()).hexdigest()[:16], "known_at": ts, "tf": self.tf,
+            "direction": d, "entry_ref": entry, "sl": sl, "tp": tp,
+            "s0_at": s1.s0_at, "s1_at": self.ts[s1.idx], "s2_at": self.ts[st.s2_idx], "s3_at": self.ts[st.s3_idx], "s4_at": ts,
+            "s1_event_id": s1.eid, "s2_event_id": st.s2_id, "s3_event_id": s3_id,
+            "zone_top": top, "zone_bottom": bot, "zone_type": ztype, "sweep_group": s1.group,
+            "killzone": self.kz[i], "rr": rr, **self._slices(st, i), "warmup": warm,
+        }
+        self.funnel["candidates"] += 1
+        self.rows.append(row)
+
+    # ---- evaluation slices (never features): filled in by the next commit
+    def _slices(self, st: _Setup, i: int) -> dict[str, bool]:
+        return dict.fromkeys(("slice_crt", "slice_silver_bullet", "slice_2022_model", "slice_unicorn", "slice_amd"), False)
+
+    # ---- driver
+    def run(self) -> None:
+        ev_at, up_at = _index_events(self.res, self.p.scale)
+        for i, ts in enumerate(self.ts):
+            self._apply(i, ev_at, up_at)
+            hs = self.htf[i]
+            if hs != self.prev_state:
+                self.state_since, self.prev_state = ts, hs
+            for d in (1, -1):  # expire sweeps older than W1 bars
+                self.pend[d] = [s for s in self.pend[d] if i - s.idx <= self.p.W1]
+            self._s4(i)
+            self._s3(i)
+            self._s2(i, ev_at)
+            if self.p.s3_wait_bars == 0:
+                self._s3(i)
+            self._s1(i, ev_at)
+
+
+_SCHEMA = {
+    "candidate_id": pl.String, "known_at": UTC_US, "tf": pl.String, "direction": pl.Int8, "entry_ref": pl.Float64,
+    "sl": pl.Float64, "tp": pl.Float64, "s0_at": UTC_US, "s1_at": UTC_US, "s2_at": UTC_US, "s3_at": UTC_US, "s4_at": UTC_US,
+    "s1_event_id": pl.String, "s2_event_id": pl.String, "s3_event_id": pl.String, "zone_top": pl.Float64,
+    "zone_bottom": pl.Float64, "zone_type": pl.String, "sweep_group": pl.String, "killzone": pl.String, "rr": pl.Float64,
+    "slice_crt": pl.Boolean, "slice_silver_bullet": pl.Boolean, "slice_2022_model": pl.Boolean, "slice_unicorn": pl.Boolean,
+    "slice_amd": pl.Boolean, "warmup": pl.Boolean,
+}
+
+
+def generate_setups_ex(bars: pl.DataFrame, tf: str, params: SetupParams | None = None, *, suite: SuiteResult | None = None,
+                       news_events: pl.DataFrame | None = None) -> SetupResult:
+    """Candidates plus drop/funnel counters. `suite` reuses an existing `run_inputs` result (then `news_events` is
+    ignored: the blackout comes from whatever sessions features that result carries)."""
+    p = params or SetupParams()
+    res = suite if suite is not None else run_inputs(bars, tf, news_events)
+    g = _Gen(bars, res, tf, p)
+    if bars.height:
+        g.run()
+    df = pl.DataFrame(g.rows, schema=_SCHEMA).sort("known_at", "candidate_id")
+    return SetupResult(df, g.drops, g.funnel, p)
+
+
+def generate_setups(bars: pl.DataFrame, tf: str, params: SetupParams | None = None, **kw: Any) -> pl.DataFrame:
+    """The P2.4 contract: one row per candidate (see module doc and `_SCHEMA`)."""
+    return generate_setups_ex(bars, tf, params, **kw).candidates
