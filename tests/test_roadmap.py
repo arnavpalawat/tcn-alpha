@@ -178,6 +178,18 @@ class RoadmapTest(BrainCase):
         self.assertIn("not on main yet", r.stderr)
         self.assertEqual(self.state()["wps"]["A"]["status"], "review")
 
+    def test_done_again_in_review_refreshes_sha_and_note(self):
+        self.brain("wp", "start", "A", "--agent", "a1")
+        wt = self.repo / ".worktrees" / "a"
+        for i, note in enumerate(("first", "second")):
+            self.write(wt, f"src/a/x{i}.py", 1)
+            self.sh("git", "add", "-A", cwd=wt)
+            self.sh("git", "commit", "-qm", f"c{i}", cwd=wt)
+            self.brain("wp", "done", "A", note)
+        rec = self.state()["wps"]["A"]
+        head = self.sh("git", "rev-parse", "--short", "wp/a").stdout.strip()
+        self.assertEqual((rec["status"], rec["sha"], rec["note"]), ("review", head, "second"))
+
     def test_gate_approval_requires_deps(self):
         r = self.brain("wp", "approve", "G", "--note", "x", check=False)
         self.assertIn("waits on B, C", r.stderr)

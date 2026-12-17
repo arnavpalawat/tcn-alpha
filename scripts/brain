@@ -742,8 +742,8 @@ def cmd_wp_done(a):
     with transaction(f"wp review {a.id}") as (doc, _):
         st = load_state(d)
         rec = st["wps"].get(a.id)
-        if not rec or rec.get("status") != "active":
-            raise BrainError(f"{a.id} is not active")
+        if not rec or rec.get("status") not in ("active", "review"):
+            raise BrainError(f"{a.id} is not active or in review")  # review: refresh sha/note after fixes
         sha = git("rev-parse", "--short", rec["branch"])
         rec.update(status="review", sha=sha, note=clean(a.note), review_at=stamp())
         save_state(d, st)
