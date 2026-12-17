@@ -68,7 +68,8 @@ def test_torn_line_is_skipped_and_not_glued(log):
     with open(log, "ab") as f:
         f.write(b'{"experiment": "a", "trunc')  # crashed writer, no newline
     trials.log_trial("a", {"x": 2}, code_version="v", log_path=log)
-    assert [t["params"]["x"] for t in trials.read_trials(log_path=log)] == [1, 2]
+    with pytest.warns(UserWarning, match="1 unparseable"):
+        assert [t["params"]["x"] for t in trials.read_trials(log_path=log)] == [1, 2]
 
 
 _WORKER = """
@@ -100,3 +101,72 @@ def test_concurrent_writers_lose_nothing(log):
 def test_git_version_returns_str_or_none():
     v = trials.git_version()
     assert v is None or isinstance(v, str)
+
+
+def test_git_version_cached_per_process(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="abc123\n" if "rev-parse" in cmd else "", stderr="")
+
+    monkeypatch.setattr(trials.subprocess, "run", fake_run)
+    trials.git_version.cache_clear()
+    try:
+        assert trials.git_version() == "abc123"
+        assert trials.git_version() == "abc123"
+        assert len(calls) == 2  # rev-parse + status, once
+        calls.clear()
+        trials.git_version.cache_clear()
+        assert trials.git_version() == "abc123" and len(calls) == 2  # cache_clear refreshes
+    finally:
+        trials.git_version.cache_clear()
+
+
+def test_log_trial_without_code_version_invokes_git_once(monkeypatch, log):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\n" if "rev-parse" in cmd else " M x\n", stderr="")
+
+    monkeypatch.setattr(trials.subprocess, "run", fake_run)
+    trials.git_version.cache_clear()
+    try:
+        recs = [trials.log_trial("a", {"i": i}, log_path=log) for i in range(5)]
+    finally:
+        trials.git_version.cache_clear()
+    assert len(calls) == 2  # not 10
+    assert {r["code_version"] for r in recs} == {"deadbeef-dirty"}
+
+
+def _torn_log(log):
+    trials.log_trial("a", {"x": 1}, code_version="v", log_path=log)
+    with open(log, "ab") as f:
+        f.write(b'garbage\n{"experiment": "a", "trunc')
+    trials.log_trial("a", {"x": 2}, code_version="v", log_path=log)
+
+
+def test_skipped_lines_warn_with_count(log):
+    _torn_log(log)
+    with pytest.warns(UserWarning, match=r"2 unparseable"):
+        assert trials.count_trials(log_path=log) == 2
+    with pytest.warns(UserWarning, match=r"2 unparseable"):
+        assert len(trials.read_trials("a", log_path=log)) == 2
+
+
+def test_clean_log_does_not_warn(log):
+    import warnings
+
+    trials.log_trial("a", {}, code_version="v", log_path=log)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert trials.count_trials(log_path=log) == 1
+
+
+def test_strict_raises_on_unparseable(log):
+    _torn_log(log)
+    with pytest.raises(ValueError, match="line 2"):
+        trials.count_trials(log_path=log, strict=True)
+    with pytest.raises(ValueError):
+        trials.read_trials(log_path=log, strict=True)

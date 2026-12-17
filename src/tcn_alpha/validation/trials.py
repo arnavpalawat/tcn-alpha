@@ -11,10 +11,12 @@ Unix only (fcntl). Locking is per machine, not across network filesystems.
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import os
 import subprocess
 import uuid
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,8 +32,16 @@ def default_log_path() -> Path:
 
 
 def git_version(cwd: Path | None = None) -> str | None:
-    """Short description of the code state: '<sha>' or '<sha>-dirty'; None if unavailable."""
-    cwd = cwd or Path(__file__).resolve().parent
+    """Short description of the code state: '<sha>' or '<sha>-dirty'; None if unavailable.
+
+    Cached per process and per cwd (two subprocesses otherwise run on every log_trial). The
+    dirty flag is therefore a snapshot from the first call; use `git_version.cache_clear()` to refresh.
+    """
+    return _git_version(cwd or Path(__file__).resolve().parent)
+
+
+@functools.lru_cache(maxsize=None)
+def _git_version(cwd: Path) -> str | None:
     try:
         sha = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10, check=True
@@ -42,6 +52,9 @@ def git_version(cwd: Path | None = None) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return f"{sha}-dirty" if dirty else sha
+
+
+git_version.cache_clear = _git_version.cache_clear  # type: ignore[attr-defined]
 
 
 def log_trial(
@@ -104,28 +117,46 @@ def log_trial(
     return record
 
 
-def iter_trials(experiment: str | None = None, *, log_path: Path | None = None) -> Iterator[dict[str, Any]]:
-    """Yield stored trials in append order. Unparseable lines (torn writes) are skipped."""
+def iter_trials(
+    experiment: str | None = None, *, log_path: Path | None = None, strict: bool = False
+) -> Iterator[dict[str, Any]]:
+    """Yield stored trials in append order.
+
+    Unparseable lines (e.g. a torn final line after a crash) are skipped, but skipping lowers the
+    trial count the DSR relies on, so a `UserWarning` with the number skipped is emitted once the
+    log is fully read. With `strict=True` the first unparseable line raises `ValueError` instead.
+    """
     path = log_path or default_log_path()
     if not path.exists():
         return
+    skipped = 0
     with open(path, encoding="utf-8") as f:
-        for raw in f:
+        for lineno, raw in enumerate(f, 1):
             raw = raw.strip()
             if not raw:
                 continue
             try:
                 rec = json.loads(raw)
             except json.JSONDecodeError:
+                if strict:
+                    raise ValueError(f"unparseable trial log line {lineno} in {path}") from None
+                skipped += 1
                 continue
             if experiment is None or rec.get("experiment") == experiment:
                 yield rec
+    if skipped:
+        warnings.warn(
+            f"{skipped} unparseable line(s) skipped in {path}; the trial count may be understated",
+            stacklevel=2,
+        )
 
 
-def read_trials(experiment: str | None = None, *, log_path: Path | None = None) -> list[dict[str, Any]]:
-    return list(iter_trials(experiment, log_path=log_path))
+def read_trials(
+    experiment: str | None = None, *, log_path: Path | None = None, strict: bool = False
+) -> list[dict[str, Any]]:
+    return list(iter_trials(experiment, log_path=log_path, strict=strict))
 
 
-def count_trials(experiment: str | None = None, *, log_path: Path | None = None) -> int:
+def count_trials(experiment: str | None = None, *, log_path: Path | None = None, strict: bool = False) -> int:
     """Number of logged trials (every line counts, duplicates included: the DSR needs the honest N)."""
-    return sum(1 for _ in iter_trials(experiment, log_path=log_path))
+    return sum(1 for _ in iter_trials(experiment, log_path=log_path, strict=strict))
