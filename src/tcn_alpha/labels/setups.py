@@ -38,13 +38,16 @@ import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import polars as pl
 
 from tcn_alpha.smc.core import run_detector
+from tcn_alpha.smc.htf import htf_bounds
 from tcn_alpha.smc.sessions import SessionFeatures
 from tcn_alpha.smc.suite import DETECTORS, SuiteResult, run_suite
 
+NY = ZoneInfo("America/New_York")
 UTC_US = pl.Datetime("us", "UTC")
 KZ_NAMES = ("asia", "london", "ny_am", "london_close", "ny_pm")
 DROP_REASONS = ("sl_wrong_side", "tp_no_level", "rr_nonpositive", "rr_below_min")
@@ -213,6 +216,10 @@ class _Gen:
         self.funnel: Counter = Counter()
         self.state_since = self.ts[0] if n else None
         self.prev_state: Any = None
+        self.crt_cur: dict | None = None
+        self.crt_done: dict[int, dict] = {}
+        self.crt_ord = -1
+        self.bar_ord: list[int] = []
 
     # ---- inputs at bar i
     def _apply(self, i: int, ev_at: dict, up_at: dict) -> None:
@@ -231,6 +238,22 @@ class _Gen:
                     lv.swept_at = self.ts[i]
             elif eid in self.fvg_by_id and ch.get("ended_at") is not None:
                 self.fvg_by_id[eid].ended = True
+
+    def _crt_fold(self, i: int) -> None:
+        c, ts = self.col, self.ts[i]
+        cur = self.crt_cur
+        if cur is not None and c["ts_open"][i] >= cur["close"]:  # closing bar missing: bucket completes late
+            self.crt_done[cur["ord"]], cur = cur, None
+        if cur is None:
+            self.crt_ord += 1
+            o, cl = htf_bounds(self.p.crt_htf, c["ts_open"][i])
+            cur = {"ord": self.crt_ord, "close": cl, "o": c["mid_o"][i], "h": c["mid_h"][i], "l": c["mid_l"][i], "c": c["mid_c"][i]}
+        else:
+            cur["h"], cur["l"], cur["c"] = max(cur["h"], c["mid_h"][i]), min(cur["l"], c["mid_l"][i]), c["mid_c"][i]
+        self.bar_ord.append(cur["ord"])
+        if ts == cur["close"]:
+            self.crt_done[cur["ord"]], cur = cur, None
+        self.crt_cur = cur
 
     # ---- stages
     def _s2(self, i: int, ev_at: dict) -> None:
@@ -384,15 +407,36 @@ class _Gen:
         self.funnel["candidates"] += 1
         self.rows.append(row)
 
-    # ---- evaluation slices (never features): filled in by the next commit
+    # ---- evaluation slices (never features): causal functions of what is known at S4
     def _slices(self, st: _Setup, i: int) -> dict[str, bool]:
-        return dict.fromkeys(("slice_crt", "slice_silver_bullet", "slice_2022_model", "slice_unicorn", "slice_amd"), False)
+        d, s1, c = st.d, st.s1, self.col
+        ztype = st.zone[2]
+        has_fvg = "fvg" in ztype
+        # CRT: C2 = the HTF candle holding the sweep, complete by S4; it wicked beyond C1 and closed back inside C1.
+        o2 = self.bar_ord[s1.idx]
+        c1, c2 = self.crt_done.get(o2 - 1), self.crt_done.get(o2)
+        crt = False
+        if c1 and c2:
+            crt = (c2["l"] < c1["l"] and c1["l"] < c2["c"] < c1["h"]) if d > 0 else (c2["h"] > c1["h"] and c1["l"] < c2["c"] < c1["h"])
+        # Silver Bullet: the zone is fixed and entered inside the same NY window, and it contains an FVG.
+        w3, w4 = _sb_window(self.ts[st.s3_idx]), _sb_window(self.ts[i])
+        sb = has_fvg and w3 is not None and w3 == w4
+        # ICT 2022: displaced break (MSS) leaves an FVG; sweep and entry sit in the same (non-Asia) killzone.
+        m22 = st.s2_disp and has_fvg and s1.kz not in (None, "asia") and s1.kz == self.kz[i]
+        # Unicorn proxy (breakers dropped, d-309d): OB and FVG overlap, the zone is their intersection.
+        uni = ztype == "ob+fvg"
+        # AMD: London sweeps the Asian extreme (Judas) and the S2 close is back beyond it (re-entry of the range).
+        want = "asia_low" if d > 0 else "asia_high"
+        back = (c["mid_c"][st.s2_idx] - s1.level) * d > 0
+        amd = s1.ltype == want and s1.kz == "london" and back
+        return {"slice_crt": crt, "slice_silver_bullet": sb, "slice_2022_model": m22, "slice_unicorn": uni, "slice_amd": amd}
 
     # ---- driver
     def run(self) -> None:
         ev_at, up_at = _index_events(self.res, self.p.scale)
         for i, ts in enumerate(self.ts):
             self._apply(i, ev_at, up_at)
+            self._crt_fold(i)
             hs = self.htf[i]
             if hs != self.prev_state:
                 self.state_since, self.prev_state = ts, hs
@@ -405,6 +449,17 @@ class _Gen:
                 self._s3(i)
             self._s1(i, ev_at)
 
+
+def _sb_window(t: dt.datetime) -> int | None:
+    m = t.astimezone(NY)
+    mins = m.hour * 60 + m.minute
+    for k, (a, b) in enumerate(SB_WINDOWS):
+        if a <= mins < b:
+            return k
+    return None
+
+
+SB_WINDOWS = ((3 * 60, 4 * 60), (10 * 60, 11 * 60), (14 * 60, 15 * 60))  # NY wall clock, research 04 §8
 
 _SCHEMA = {
     "candidate_id": pl.String, "known_at": UTC_US, "tf": pl.String, "direction": pl.Int8, "entry_ref": pl.Float64,
