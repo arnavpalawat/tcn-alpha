@@ -37,6 +37,7 @@ from tcn_alpha.validation import trials
 PIP = 0.0001
 CostFn = Callable[[dt.datetime], float]  # entry timestamp -> expected round-trip cost in pips
 METRICS = ("gross_pips", "exec_pips", "net_pips", "gross_atr", "mfe_pips", "hit_target")
+PRIMARY_METRICS = ("gross_pips", "exec_pips", "net_pips", "gross_atr")
 
 # ---------------------------------------------------------------------------------------------------------------
 # Every column-name / attrs-key assumption about the detector tables lives here (contracts are still moving).
@@ -314,3 +315,113 @@ def round_number_experiment(bars: pl.DataFrame, cost_fn: CostFn, *, horizons: Se
               "placebo_offset": placebo_offset, "placebo_exclude": placebo_exclude, "n_boot": n_boot, "seed": seed}
     log_comparisons("p2_6_round_numbers", params, rows, log_path=log_path, enabled=log)
     return obs_df, cmp_df
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# experiment 4: sweep outcome base rates and forward return per class, real vs placebo levels
+
+DEPTH_EDGES = (0.25, 0.5, 1.0)  # penetration in ATR
+DEPTH_LABELS = ("<0.25", "0.25-0.5", "0.5-1", "1+")
+
+
+def _json_col(df: pl.DataFrame, col: str) -> list[dict]:
+    return [json.loads(x) if x else {} for x in df[col].to_list()]
+
+
+def depth_bucket(pen_atr: float | None, edges: Sequence[float] = DEPTH_EDGES) -> str:
+    if pen_atr is None or not math.isfinite(pen_atr):
+        return "na"
+    return DEPTH_LABELS[int(np.searchsorted(edges, pen_atr, side="right"))]
+
+
+def sweep_table(events: pl.DataFrame, updates: pl.DataFrame) -> pl.DataFrame:
+    """One row per `sweep_breach` event: level_type / group / penetration (primary_* first), breach `known_at`,
+    breach `direction` (+1 = above a BSL), session and depth bucket, and the DELAYED outcome from the state updates:
+    `resolved_class` ('unresolved' if none yet) and `resolved_at` (that update's known_at; a target, never a feature)."""
+    sw = events.filter(pl.col(EV_TYPE) == SWEEP_TYPE)
+    schema = {"event_id": pl.String, "known_at": events.schema[EV_KNOWN], "direction": pl.Int64, "level_type": pl.String,
+              "group": pl.String, "penetration_atr": pl.Float64, "depth": pl.String, "is_placebo": pl.Boolean,
+              "resolved_class": pl.String, "resolved_at": events.schema[EV_KNOWN], "session": pl.String}
+    if sw.height == 0:
+        return pl.DataFrame(schema=schema)
+    resolved: dict[str, tuple] = {}
+    up = updates.filter(pl.col(UP_ID).is_in(sw[EV_ID].implode())).sort(UP_KNOWN)
+    for eid, ts, ch in zip(up[UP_ID], up[UP_KNOWN], _json_col(up, UP_CHANGES)):
+        if ch.get(CLASS_KEY) is not None:
+            resolved[eid] = (ch[CLASS_KEY], ts)
+    rows = []
+    for r, a in zip(sw.iter_rows(named=True), _json_col(sw, EV_ATTRS)):
+        lt = first_key(a, LEVEL_TYPE_KEYS, "unknown")
+        grp = first_key(a, GROUP_KEYS, PLACEBO if lt == PLACEBO else "unknown")
+        pen = first_key(a, PENETRATION_KEYS)
+        pen = float(pen) if pen is not None else math.nan
+        cls, rat = resolved.get(r[EV_ID], ("unresolved", None))
+        rows.append({"event_id": r[EV_ID], "known_at": r[EV_KNOWN], "direction": int(r[EV_DIR]), "level_type": lt, "group": grp,
+                     "penetration_atr": pen, "depth": depth_bucket(pen), "is_placebo": grp == PLACEBO or lt == PLACEBO,
+                     "resolved_class": cls, "resolved_at": rat})
+    out = pl.DataFrame(rows, schema={k: v for k, v in schema.items() if k != "session"})
+    return out.with_columns(session_expr("known_at").alias("session"))
+
+
+def sweep_base_rates(sw: pl.DataFrame, by: Sequence[str]) -> pl.DataFrame:
+    """Counts and rates of the three classes per `by` cell. Rates are shares of RESOLVED sweeps in the cell
+    (wick + failed + held = 1); `n_unresolved` are breaches too recent for their N-bar window (data end)."""
+    agg = [pl.len().alias("n")] + [(pl.col("resolved_class") == c).sum().alias(f"n_{c}") for c in CLASSES]
+    out = (sw.group_by(list(by), maintain_order=False).agg(agg)
+           .with_columns(n_resolved=sum(pl.col(f"n_{c}") for c in CLASSES)))
+    out = out.with_columns(n_unresolved=pl.col("n") - pl.col("n_resolved"))
+    out = out.with_columns([(pl.col(f"n_{c}") / pl.col("n_resolved")).alias(f"rate_{c}") for c in CLASSES])
+    return out.sort(list(by))
+
+
+def implied_direction(cls: str, breach_dir: int) -> int:
+    """Trade direction the class implies: a wick sweep or failed breakout reverses (-breach), a held breakout continues."""
+    return breach_dir if cls == "held_breakout" else -breach_dir
+
+
+def sweep_experiment(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataFrame, cost_fn: CostFn, *,
+                     horizons: Sequence[int] = (3, 6, 12), min_n: int = 30, metrics: Sequence[str] = PRIMARY_METRICS,
+                     n_boot: int = 2000, seed: int = 0, log_path: Path | None = None,
+                     log: bool = True) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Returns (rates, observations, comparison).
+      rates       : base rates by group, level_type, session, depth, and group x depth (see `sweep_base_rates`)
+      observations: forward returns after each RESOLVED sweep, entered at the close of its resolution bar in the
+                    class-implied direction (positive = the ICT story: reversal for wick/failed, continuation for held)
+      comparison  : per (class, group, horizon, metric) real-vs-placebo (baseline='placebo') and vs zero; group
+                    'real_all' pools every non-placebo group. Cells with fewer than `min_n` sweeps are skipped."""
+    sw = sweep_table(events, updates)
+    rates = pl.concat([sweep_base_rates(sw, [d]).with_columns(dim=pl.lit(d), key=pl.col(d).cast(pl.String)).drop(d)
+                       for d in ("group", "level_type", "session", "depth")]
+                      + [sweep_base_rates(sw, ["group", "depth"]).with_columns(
+                          dim=pl.lit("group|depth"), key=pl.col("group") + "|" + pl.col("depth")).drop("group", "depth")],
+                      how="vertical_relaxed")
+    ba = BarArrays.from_frame(bars)
+    pos = pl.DataFrame({"resolved_at": bars.sort(B_TS)[B_TS], "idx": np.arange(bars.height)})
+    res = sw.filter(pl.col("resolved_class") != "unresolved").join(pos, on="resolved_at", how="inner", maintain_order="left")
+    if res.height:
+        res = res.with_columns(pl.when(pl.col("resolved_class") == "held_breakout").then(pl.col("direction"))
+                               .otherwise(-pl.col("direction")).alias("implied"))  # = implied_direction()
+        fr = forward_returns(ba, res["idx"].to_numpy(), res["implied"].to_numpy(), horizons, cost_fn)
+        meta = res.select(pl.int_range(pl.len()).alias("sig"), "event_id", "resolved_class", "group", "level_type",
+                          "depth", "is_placebo", pl.col("session").alias("sweep_session"))
+        obs = fr.join(meta, on="sig", how="inner")
+    else:
+        obs = pl.DataFrame()
+    rows: list[dict] = []
+    if obs.height:
+        for cls in CLASSES:
+            c = obs.filter(pl.col("resolved_class") == cls)
+            plc = c.filter(pl.col("is_placebo"))
+            real = c.filter(~pl.col("is_placebo"))
+            cells = [("real_all", real)] + [(g, real.filter(pl.col("group") == g)) for g in sorted(real["group"].unique())]
+            for name, cell in cells:
+                if cell.filter(pl.col("horizon") == horizons[0]).height < min_n:
+                    continue
+                keys = {"experiment": "sweep_outcomes", "class": cls, "group": name}
+                if plc.filter(pl.col("horizon") == horizons[0]).height >= min_n:
+                    rows += compare(cell, plc, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed)
+                rows += compare(cell, None, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed)
+    params = {"horizons": list(horizons), "min_n": min_n, "metrics": list(metrics), "n_boot": n_boot, "seed": seed,
+              "depth_edges": list(DEPTH_EDGES)}
+    log_comparisons("p2_6_sweep_outcomes", params, rows, log_path=log_path, enabled=log)
+    return rates, obs, pl.DataFrame(rows)
