@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "SMC-aware concept-bottleneck ensemble for EURUSD"
 requires-python = ">=3.12"
 dependencies = [
+    "certifi",
     "polars>=1.0",
 ]
 

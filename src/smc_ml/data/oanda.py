@@ -8,12 +8,15 @@ Verified against the practice API (2026-12-17):
 
 from __future__ import annotations
 
+import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Mapping
+
+import certifi
 
 from smc_ml.config import OandaSettings
 
@@ -28,10 +31,14 @@ class OandaError(RuntimeError):
     pass
 
 
+# Verified TLS with certifi's CA bundle: python.org macOS builds ship without system CAs.
+_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+
+
 def urllib_transport(url: str, headers: Mapping[str, str], timeout: float):
     req = urllib.request.Request(url, headers=dict(headers))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers or {}), e.read()
@@ -91,7 +98,11 @@ class OandaClient:
             self._throttle()
             try:
                 status, headers, body = self._transport(url, self._headers(), self._timeout)
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            except urllib.error.URLError as e:
+                if isinstance(e.reason, ssl.SSLCertVerificationError):
+                    raise OandaError(f"TLS certificate verification failed for {url}: {e.reason}") from e
+                status, headers, body, last_error = -1, {}, b"", repr(e)
+            except (TimeoutError, ConnectionError) as e:
                 status, headers, body, last_error = -1, {}, b"", repr(e)
             if 200 <= status < 300:
                 return FetchResult(url, status, body, attempt)

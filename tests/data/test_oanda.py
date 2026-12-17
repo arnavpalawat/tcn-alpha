@@ -86,3 +86,14 @@ def test_rejects_empty_window():
     client, _, _ = make([])
     with pytest.raises(ValueError):
         client.fetch_candles("EUR_USD", "S5", 5, 5)
+
+
+def test_tls_verification_failure_is_not_retried():
+    import ssl
+    import urllib.error
+
+    err = urllib.error.URLError(ssl.SSLCertVerificationError(1, "unable to get local issuer certificate"))
+    client, t, _ = make([err, (200, {}, b"ok")])
+    with pytest.raises(OandaError, match="TLS certificate verification failed"):
+        client.fetch_candles("EUR_USD", "S5", 0, 5)
+    assert len(t.calls) == 1
