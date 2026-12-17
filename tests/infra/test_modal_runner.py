@@ -113,3 +113,99 @@ def test_budget_guard():
         mr.check_budget(mr.RunPlan("modal", 100, 1.0, 1.5, 30.0))  # 150 > 30
     with pytest.raises(mr.BudgetExceeded):
         mr.check_budget(mr.RunPlan("modal", 1, 1.0, 1.5, None))
+
+
+class _FakeModal:
+    """Stand-in for the modal module: records calls, runs the function in-process, never networks."""
+
+    def __init__(self):
+        self.mapped, self.uploaded, self.fn_kwargs, self.secrets = None, [], None, 0
+        outer = self
+
+        class Vol:
+            @staticmethod
+            def from_name(name, create_if_missing=False):
+                outer.volume = name
+                return Vol()
+
+            def batch_upload(self, force=False):
+                import contextlib
+
+                @contextlib.contextmanager
+                def cm():
+                    yield types.SimpleNamespace(put_file=lambda src, dst: outer.uploaded.append(dst))
+                return cm()
+
+        class Image:
+            @staticmethod
+            def debian_slim(**k):
+                return Image()
+
+            def pip_install(self, *a):
+                outer.pip = a
+                return self
+
+            def add_local_python_source(self, *a):
+                return self
+
+        class App:
+            def __init__(self, name):
+                pass
+
+            def function(self, **kw):
+                outer.fn_kwargs = kw
+
+                def deco(f):
+                    def map_(items, return_exceptions=False):
+                        outer.mapped = list(items)
+                        return [f(i) for i in outer.mapped]
+                    return types.SimpleNamespace(map=map_)
+                return deco
+
+            def run(self):
+                import contextlib
+                return contextlib.nullcontext()
+
+        self.Volume, self.Image, self.App = Vol, Image, App
+
+
+def test_modal_backend_maps_exact_specs_and_logs_locally(toy, tmp_path, monkeypatch):
+    from tcn_alpha.data import bars
+
+    ext = tmp_path / "ext"
+    _bars(bars.bars_path(ext, "EUR_USD", "M5", 2023), [dt.datetime(2023, 3, 1)])
+    monkeypatch.setattr(mr, "REMOTE_ROOT", str(ext))  # container mount -> local extract
+    fake, log = _FakeModal(), tmp_path / "t.jsonl"
+    jobs = mr.make_jobs("toyjobs:flaky", {"a": 1}, _folds(), [5])
+    out = mr.run_jobs(jobs, "modal", experiment="m", log_path=log, budget_usd=30, est_hours_per_job=0.1,
+                      extract_dir=ext, max_parallel=3, modal_module=fake)
+    assert fake.mapped == jobs  # exactly the specs, nothing added
+    assert fake.volume == mr.DEFAULT_VOLUME and fake.uploaded == ["/bars/oanda/EUR_USD/M5/2023.parquet"]
+    assert fake.fn_kwargs["max_containers"] == 3 and "secrets" not in fake.fn_kwargs
+    assert [o["status"] for o in out] == ["ok", "error", "ok"]
+    assert len(trials.read_trials("m", log_path=log)) == 3  # logged locally, errors included
+
+
+def test_modal_over_budget_and_dry_run_spend_nothing(toy, tmp_path, capsys):
+    fake, log = _FakeModal(), tmp_path / "t.jsonl"
+    jobs = mr.make_jobs("toyjobs:ok", {"a": 1}, _folds(), [1, 2])
+    kw = dict(experiment="m", log_path=log, extract_dir=tmp_path, modal_module=fake, est_hours_per_job=2.0)
+    with pytest.raises(mr.BudgetExceeded):
+        mr.run_jobs(jobs, "modal", budget_usd=5, **kw)  # 6 jobs x 2h x 1.5 = 18 > 5
+    plan = mr.run_jobs(jobs, "modal", budget_usd=5, dry_run=True, **kw)
+    assert plan.est_cost_usd == 18.0 and "~$18.00" in capsys.readouterr().out
+    assert fake.mapped is None and fake.uploaded == [] and not log.exists()
+
+
+def test_modal_refuses_sealed_extract_and_credential_params(toy, tmp_path):
+    bad = tmp_path / "ext"
+    _bars(bad / "2024.parquet", [dt.datetime(2024, 2, 1)])
+    fake = _FakeModal()
+    jobs = mr.make_jobs("toyjobs:ok", {"a": 1}, _folds(1), [1])
+    with pytest.raises(PermissionError):
+        mr.run_jobs(jobs, "modal", experiment="m", budget_usd=30, extract_dir=bad, modal_module=fake,
+                    log_path=tmp_path / "t.jsonl")
+    assert fake.uploaded == [] and fake.mapped is None
+    leaky = mr.make_jobs("toyjobs:ok", {"OANDA_API_TOKEN": "x"}, _folds(1), [1])
+    with pytest.raises(ValueError, match="credentials"):
+        mr.run_jobs(leaky, "modal", experiment="m", budget_usd=30, extract_dir=tmp_path, modal_module=fake)

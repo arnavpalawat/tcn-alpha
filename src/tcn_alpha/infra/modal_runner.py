@@ -196,27 +196,6 @@ def _run_local(specs: Sequence[JobSpec], root: Path | None, max_parallel: int, d
         yield from ex.map(execute_job, specs, [root] * len(specs), [device] * len(specs))
 
 
-def run_jobs(
-    jobs: Sequence[JobSpec],
-    backend: str = "local",
-    *,
-    experiment: str,
-    max_parallel: int = 1,
-    log_path: Path | None = None,
-    data_root: Path | None = None,
-    device: str | None = None,
-) -> list[dict[str, Any]]:
-    """Execute `jobs` and log every one locally. Returns outcomes in job order."""
-    if backend != "local":
-        raise ValueError(f"unknown backend {backend!r}")
-    jobs = list(jobs)
-    outcomes = []
-    for spec, outcome in zip(jobs, _run_local(jobs, data_root, max_parallel, device)):
-        log_outcome(experiment, spec, outcome, log_path)
-        outcomes.append(outcome)
-    return outcomes
-
-
 # --------------------------------------------------------------------------------------
 # Holdout-safe staging: only a dev/val-only extract may ever leave the machine.
 # --------------------------------------------------------------------------------------
@@ -319,3 +298,105 @@ def check_budget(plan: RunPlan) -> RunPlan:
     if plan.est_cost_usd > plan.budget_usd:
         raise BudgetExceeded(f"{plan.describe()} exceeds the budget; refusing to launch")
     return plan
+
+
+# --------------------------------------------------------------------------------------
+# Modal backend (lazy import; never writes the trial log; no secrets in image or params)
+# --------------------------------------------------------------------------------------
+
+DEFAULT_VOLUME = "tcn-alpha-extract"
+REMOTE_ROOT = "/extract"
+_SECRET_MARKERS = ("oanda", ".env", "api_token", "secret", "password")
+
+
+def _reject_secrets(spec: JobSpec) -> None:
+    blob = json.dumps(spec.params).lower()
+    if any(m in blob for m in _SECRET_MARKERS):
+        raise ValueError("job params look like they carry credentials; jobs need no broker access")
+
+
+def _remote_entry(spec: JobSpec) -> dict[str, Any]:
+    """Runs in the container: reads only the mounted dev/val extract, returns the outcome."""
+    return execute_job(spec, REMOTE_ROOT)
+
+
+def _run_modal(specs, extract_dir, volume_name, gpu, timeout_s, max_parallel, modal=None):
+    if modal is None:
+        import modal  # noqa: PLC0415 - lazy: local backend and tests never need it
+    files = sorted(p for p in extract_dir.rglob("*") if p.is_file())
+    assert_extract_clean(files)  # last gate before anything leaves the machine
+    vol = modal.Volume.from_name(volume_name, create_if_missing=True)
+    with vol.batch_upload(force=True) as batch:
+        for p in files:
+            batch.put_file(str(p), "/" + p.relative_to(extract_dir).as_posix())
+    # Image carries only numpy/polars and the tcn_alpha package source: no Secret, no env, no .env.
+    image = (
+        modal.Image.debian_slim(python_version="3.12")
+        .pip_install("numpy", "polars")
+        .add_local_python_source("tcn_alpha")
+    )
+    app = modal.App("tcn-alpha-runner")
+    fn = app.function(
+        image=image, volumes={REMOTE_ROOT: vol}, gpu=gpu, timeout=timeout_s,
+        max_containers=max(1, max_parallel), serialized=True,
+    )(_remote_entry)
+    with app.run():
+        raw = list(fn.map(specs, return_exceptions=True))
+    return [
+        {"status": "error", "result": None, "error": f"{type(r).__name__}: {r}"}
+        if isinstance(r, BaseException) else r
+        for r in raw
+    ]
+
+
+def run_jobs(
+    jobs: Sequence[JobSpec],
+    backend: str = "local",
+    *,
+    experiment: str,
+    max_parallel: int = 1,
+    log_path: Path | None = None,
+    data_root: Path | None = None,
+    device: str | None = None,
+    budget_usd: float | None = None,
+    est_hours_per_job: float = 1.0,
+    rate_usd_per_job_hour: float = DEFAULT_RATE_USD_PER_JOB_HOUR,
+    dry_run: bool = False,
+    extract_dir: Path | None = None,
+    volume_name: str = DEFAULT_VOLUME,
+    gpu: str | None = None,
+    timeout_s: int = 3600,
+    modal_module: Any = None,
+) -> list[dict[str, Any]] | RunPlan:
+    """Execute `jobs` on `backend` and log every one locally. Returns outcomes in job order.
+
+    local: sequential (`max_parallel<=1`) or process pool; device picked mps -> cuda -> cpu.
+    modal: needs `budget_usd` and `extract_dir` (a dev/val-only extract from `build_extract`);
+    `max_parallel` caps concurrent containers. `modal_module` injects a fake for tests.
+    `dry_run=True` prints the plan and its estimated cost and returns the `RunPlan` without
+    launching, uploading or logging anything.
+    """
+    if backend not in ("local", "modal"):
+        raise ValueError(f"unknown backend {backend!r}")
+    jobs = list(jobs)
+    rate = rate_usd_per_job_hour if backend == "modal" else 0.0
+    plan = RunPlan(backend, len(jobs), est_hours_per_job, rate, budget_usd)
+    if dry_run:
+        print(plan.describe())
+        return plan
+    if backend == "modal":
+        check_budget(plan)
+        if extract_dir is None:
+            raise ValueError("modal backend needs extract_dir (see build_extract)")
+        for s in jobs:
+            _reject_secrets(s)
+        outcomes = _run_modal(
+            jobs, Path(extract_dir), volume_name, gpu, timeout_s, max_parallel, modal_module
+        )
+    else:
+        outcomes = _run_local(jobs, data_root, max_parallel, device)
+    results = []
+    for spec, outcome in zip(jobs, outcomes):
+        log_outcome(experiment, spec, outcome, log_path)
+        results.append(outcome)
+    return results
