@@ -274,3 +274,13 @@ def test_per_fold_table_covers_only_usable_rows():
     folds = bl.fold_table(usable, {}, cfg)
     assert folds["n"].sum() == usable.height and folds.height >= 2
     assert (folds["test_start"].diff().drop_nulls() == dt.timedelta(days=20)).all()
+
+
+# ---- report -------------------------------------------------------------------------------------
+def test_report_renders_every_section_on_synthetic_results(planted, tmp_path):
+    md = bl.write_report(planted, tmp_path / "r" / "report.md").read_text()
+    for h in ("## Configuration", "## Net-of-cost metrics", "## Real vs placebo draws", "## SPA (Hansen)",
+              "## Placebo coverage", "## Per fold", "real vs always-flat", "entry_beyond_barrier"):
+        assert h in md
+    assert "| real (rule-only SMC) | 120 |" in md and "nan" not in md.lower().replace("nan%", "")
+    assert md.count("\n|") > 40 and "Label vs engine consistency: OK" in md

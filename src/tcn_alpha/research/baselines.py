@@ -526,3 +526,74 @@ def run_baselines(candidates: pl.DataFrame, bars, s5: pl.DataFrame | None, cfg: 
                                            returns=[float(x) for x in ret], metrics=_clean(met),
                                            log_path=log_path))
     return res
+
+
+# ---- report --------------------------------------------------------------------------------------
+def _f(x, nd: int = 3) -> str:
+    if x is None or (isinstance(x, float) and not math.isfinite(x)):
+        return "n/a"
+    if not isinstance(x, (float, np.floating)):
+        return str(x)
+    if x == int(x) and abs(x) >= 1:
+        return str(int(x))
+    return f"{x:.0e}" if 0 < abs(x) < 0.01 else f"{x:.{nd}f}"
+
+
+def md_table(headers: list[str], rows: list[list]) -> str:
+    lines = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    lines += ["| " + " | ".join(_f(c) for c in r) + " |" for r in rows]
+    return "\n".join(lines)
+
+
+def render_report(res: BaselineResult, title: str = "P2.5 baselines (net of costs)") -> str:
+    """Markdown report. Every metric is per trade in R, net of spread, slippage and commission."""
+    cfg, out = res.cfg, [f"# {title}", ""]
+    out += ["## Configuration", "", md_table(["parameter", "value"], [[k, "(from candidates)" if v is None else v]
+                                                           for k, v in cfg.as_dict().items()]), ""]
+    out += [f"Candidates in: {res.n_candidates}. Excluded before any metric (exclusive, in this order):", "",
+            md_table(["reason", "rows"], [[k, v] for k, v in res.exclusions.items()]), ""]
+    c = res.consistency
+    out += ["Label vs engine consistency: " + ("not run" if c is None else
+            f"{'OK' if c.ok else 'MISMATCH'}; compared {c.n_compared} ({c.n_barrier} barrier, {c.n_time} time), "
+            f"{c.n_rejected} entry_beyond_barrier rejected; max |dR| barrier {c.max_abs_dR_barrier:.2e}, "
+            f"time {c.max_abs_dR_time:.2e}"), ""]
+    rows = [["real (rule-only SMC)", res.real["n"], res.real["hit_rate"], res.real["mean_R"], res.real["sharpe"]]]
+    for a, ac in res.arms.items():
+        d = ac.draws
+        rows.append([f"{a} (mean over {d.height} draws)", d["n"].mean() if d.height else math.nan,
+                     d["hit_rate"].mean() if d.height else math.nan, d["mean_R"].mean() if d.height else math.nan,
+                     d["sharpe"].mean() if d.height else math.nan])
+    out += ["## Net-of-cost metrics", "", md_table(["arm", "n trades (per draw)", "hit rate", "mean R", "Sharpe/trade"], rows), ""]
+    rows = []
+    for a, ac in res.arms.items():
+        for m in METRICS:
+            d = ac.draws[m].drop_nulls().drop_nans()
+            lo, hi = (d.quantile(0.05), d.quantile(0.95)) if d.len() else (math.nan, math.nan)
+            rows.append([a, m, res.real[m], f"{_f(lo)} .. {_f(hi)}", ac.percentile[m], ac.p_value[m]])
+    out += ["## Real vs placebo draws", "", "Percentile of the real value among the per-draw values; p = share of draws >= real "
+            "(smoothed). Draws are on different trade subsets for placebo_zone (not every zone is tapped).", "",
+            md_table(["baseline", "metric", "real", "placebo p5 .. p95", "real percentile", "one-sided p"], rows), ""]
+    rows = [[f"real vs {a}", ac.n_pairs, ac.mean_diff_R, *(_spa_cells(ac.spa))] for a, ac in res.arms.items()]
+    rows.append(["real vs always-flat", res.real["n"], res.real["mean_R"], *_spa_cells(res.spa_flat)])
+    out += ["## SPA (Hansen), per-trade R", "", "Real paired per candidate with the mean of its placebo trades.", "",
+            md_table(["comparison", "pairs", "mean diff R", "statistic", "p lower", "p consistent", "p upper"], rows), ""]
+    rows = [[a, ac.coverage, ac.same_entry_share] for a, ac in res.arms.items()]
+    out += ["## Placebo coverage", "", md_table(["baseline", "real candidates with a placebo", "placebo entering on the real bar"], rows), ""]
+    if res.folds.height:
+        cols = ["fold", "test_start", "n", "hit_rate", "mean_R", "sharpe"] + [c for c in res.folds.columns
+                                                                            if c.endswith(("_mean_R", "_n_per_draw")) and c != "mean_R"]
+        out += ["## Per fold (walk-forward test windows)", "",
+                md_table(cols, [[r[c] if c != "test_start" else r[c].date().isoformat() for c in cols]
+                                for r in res.folds.iter_rows(named=True)]), ""]
+    out += ["Trials logged: " + ", ".join(t["trial_id"][:8] for t in res.trials), ""]
+    return "\n".join(out)
+
+
+def _spa_cells(spa) -> list:
+    return [math.nan] * 4 if spa is None else [spa.statistic, spa.p_lower, spa.p_consistent, spa.p_upper]
+
+
+def write_report(res: BaselineResult, path: Path, title: str = "P2.5 baselines (net of costs)") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_report(res, title), encoding="utf-8")
+    return path
