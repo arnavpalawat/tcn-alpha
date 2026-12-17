@@ -1,7 +1,9 @@
 """News v1: fixed schedule of major recurring events (NFP, CPI, FOMC, ECB).
 
 Source of truth: `news_events.csv` next to this module, one row per release, every row
-citing the official page it came from. Times are local to the publisher (`tz`), converted
+citing the official page it came from. `time_source` says where the time came from:
+`official` (stated on that page) or `market` (the page gives no time; measured from the
+price reaction in our own S5 data, see `event_response`). Times are local to the publisher (`tz`), converted
 with zoneinfo, so DST is handled per date.
 
 Causality: scheduled events are published months ahead, so "minutes to next event" may use
@@ -11,12 +13,13 @@ them. Unscheduled events (emergency cuts) are only knowable afterwards: they fee
 
 from __future__ import annotations
 
+import datetime as dt
 from pathlib import Path
 
 import polars as pl
 
 EVENTS_CSV = Path(__file__).with_name("news_events.csv")
-COLUMNS = ["event", "date", "time_local", "tz", "scheduled", "source_url"]
+COLUMNS = ["event", "date", "time_local", "tz", "scheduled", "time_source", "source_url"]
 VALID_TZ = {"America/New_York", "Europe/Berlin"}
 
 
@@ -30,6 +33,7 @@ def load_events(path: Path = EVENTS_CSV) -> pl.DataFrame:
         pl.any_horizontal(pl.col(COLUMNS).is_null())
         | ~pl.col("tz").is_in(list(VALID_TZ))
         | ~pl.col("scheduled").is_in(["true", "false"])
+        | ~pl.col("time_source").is_in(["official", "market"])
         | ~pl.col("time_local").str.contains(r"^\d{2}:\d{2}$")
         | ~pl.col("source_url").str.starts_with("https://")
     )
@@ -44,7 +48,7 @@ def load_events(path: Path = EVENTS_CSV) -> pl.DataFrame:
     ]
     ev = (pl.concat(frames) if frames else raw.with_columns(pl.lit(None, pl.Datetime("us", "UTC")).alias("ts")))
     ev = ev.with_columns((pl.col("scheduled") == "true").alias("scheduled")).select(
-        "ts", "event", "scheduled", "date", "time_local", "tz", "source_url"
+        "ts", "event", "scheduled", "date", "time_local", "tz", "time_source", "source_url"
     ).sort("ts")
     dupes = ev.filter(ev.select("event", "ts").is_duplicated())
     if dupes.height:
@@ -73,3 +77,17 @@ def features(ts: pl.Series, events: pl.DataFrame, blackout_before_min: int = 15,
         .sort("_i")
     )
     return out.select("ts", "min_to_next_event", "next_event", "min_since_event", "last_event", "in_blackout")
+
+
+def event_response(s5: pl.DataFrame, ts: list, after_s: int = 120, before_s: int = 1800) -> pl.DataFrame:
+    """QA for event times: mid-price activity (sum of |S5 mid change| in pips-agnostic price units)
+    in the `after_s` seconds from each candidate time, divided by the per-second rate in the
+    `before_s` seconds before it. A real release shows a large ratio exactly at its time."""
+    mid = s5.sort("ts").select("ts", ((pl.col("bid_c") + pl.col("ask_c")) / 2).diff().abs().alias("move"))
+    rows = []
+    for t in ts:
+        post = mid.filter((pl.col("ts") >= t) & (pl.col("ts") < t + dt.timedelta(seconds=after_s)))["move"].sum()
+        pre = mid.filter((pl.col("ts") >= t - dt.timedelta(seconds=before_s)) & (pl.col("ts") < t))["move"].sum()
+        pre_rate = pre / before_s
+        rows.append({"ts": t, "post": post, "pre": pre, "ratio": (post / after_s) / pre_rate if pre_rate else None})
+    return pl.DataFrame(rows, schema={"ts": pl.Datetime("us", "UTC"), "post": pl.Float64, "pre": pl.Float64, "ratio": pl.Float64})
