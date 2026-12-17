@@ -345,3 +345,62 @@ def test_zone_run_is_deterministic_and_matched_bars_exclude_zone_bars():
     ev = pl.DataFrame({"event_id": ["a", "b", "c"], "type": ["fvg", "swing_high", "order_block"], "direction": [1, 1, -1],
                        "known_at": [START] * 3, "top": [2.0, None, 3.0], "bottom": [1.0, None, 2.0]})
     assert pm.zones_from_events(ev)["zone_id"].to_list() == ["a", "c"]
+
+
+# ----------------------------------------------------------------------------- verdict, report, entry point
+
+import json  # noqa: E402
+
+
+def test_verdict_supported_on_planted_and_not_supported_on_null(planted, tmp_path):
+    res, _, (bars, f, c) = planted
+    v = pm.premise_verdict(res)
+    assert v["status"] == "supported" and v["concepts_beat_placebo"] and v["concepts_add_over_context"]
+    assert v["effect"]["ci"][0] > 0 and v["effect"]["delta_concepts_over_placebo"] > 0 and "leakage" in v["concept_leakage_note"].lower()
+    bars0, f0, c0 = make_market(seed=1, beta=0.0)
+    null = pm.run_premise_test(c0, f0, bars0, config=CFG, log_path=tmp_path / "n.jsonl")
+    vn = pm.premise_verdict(null)
+    assert vn["status"] == "not_supported" and not vn["concepts_beat_placebo"] and vn["effect"]["ci"][0] < 0 < vn["effect"]["ci"][1]
+
+
+def test_leakage_note_flags_signal_carried_only_by_continuous_channels(tmp_path):
+    """c0 is continuous (soft); the only hard columns are pure-noise flags: the soft set wins -> warning."""
+    bars, f, c = make_market(seed=0, beta=0.5, k=3)
+    f = f.with_columns(flag=pl.Series(np.random.default_rng(9).integers(0, 2, f.height)).cast(pl.Float64))
+    res = pm.run_premise_test(c, f, bars, config=CFG, log_path=tmp_path / "l.jsonl")
+    assert res["hard_cols"] == ["flag"]
+    assert "LEAKAGE WARNING" in pm.premise_verdict(res)["concept_leakage_note"]
+
+
+def test_report_writer_and_json_are_complete_and_json_safe(planted, tmp_path):
+    res, _, (bars, f, c) = planted
+    zb, zz = _walk(0, inject=True)
+    zr = pm.zone_vs_random(zz, zb, config=ZC)
+    v = pm.premise_verdict(res, zr)
+    path = pm.write_report(tmp_path / "r" / "report.md", res, v, zr)
+    md = path.read_text()
+    for needle in ("Status: supported", "logit/concepts", "logit/placebo", "logit/context", "fvg/paired", "Caveats"):
+        assert needle in md
+    assert json.loads(path.with_suffix(".json").read_text())["verdict"]["status"] == "supported"
+    assert v["zones"]["zones_beat_random"] is True
+
+
+def test_main_wires_loader_suite_and_report_on_synthetic_data_only(monkeypatch, tmp_path):
+    from tcn_alpha.data import splits
+    from tcn_alpha.smc import suite
+
+    bars, f, c = make_market(seed=0, beta=0.5, k=3)
+    seen = {}
+
+    def fake_load(instrument, tf, start, end, purpose, **kw):
+        seen["purpose"] = purpose
+        return bars
+
+    ev = pl.DataFrame({"event_id": ["a"], "type": ["fvg"], "direction": [1], "known_at": [bars["ts_close"][50]], "top": [1.1], "bottom": [1.099]})
+    monkeypatch.setattr(splits, "load_bars", fake_load)
+    monkeypatch.setattr(suite, "run_suite", lambda b, tf: suite.SuiteResult(ev, ev, f, {}))
+    c.write_parquet(tmp_path / "c.parquet")
+    rc = pm.main(["--start", "2014-01-06", "--end", "2015-01-01", "--candidates", str(tmp_path / "c.parquet"), "--out", str(tmp_path / "o" / "r.md"),
+                  "--log", str(tmp_path / "t.jsonl"), "--n-placebo", "5", "--heads", "logit"])
+    assert rc == 0 and seen["purpose"] == "development" and (tmp_path / "o" / "r.md").exists()
+    assert trials.count_trials("premise_test", log_path=tmp_path / "t.jsonl") >= 3

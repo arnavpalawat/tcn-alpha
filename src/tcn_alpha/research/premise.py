@@ -601,3 +601,142 @@ def _zone_summary(rows: list, rng: np.random.Generator, cfg: ZoneConfig) -> dict
             d_r.append(re[3] - float(np.mean([p[3] for p in pr])))
     boot = lambda x: paired_bootstrap(np.array(x, float), rng, cfg.n_boot, cfg.alpha)  # noqa: E731
     return {"real": real, "placebo": plc, "paired": {"fill_rate": boot(d_fill), "hit_rate": boot(d_hit), "mean_R": boot(d_r)}}
+
+
+# ----------------------------------------------------------------------------- Gate 2 verdict, report, real-run entry point
+
+CAVEATS = (
+    "Development data only (2010-2021); the sealed holdout is never touched.",
+    "Fold-level CIs treat folds as exchangeable draws; with few folds they are wide and with serial dependence still optimistic.",
+    "Zone-level CIs are optimistic: zones overlap in time and share placebo bars.",
+    "Linear head only: a null result does not exclude nonlinear concept interactions (that is Phase 4's question).",
+    "Placebo breaks concept<->context dependence (see module docstring); the context-only variant is the reference for 'adds over context'.",
+)
+
+
+def _excl_zero(ci: dict | None) -> int:
+    """+1 if the CI is strictly above 0, -1 if strictly below, else 0."""
+    if not ci or ci.get("lo") is None:
+        return 0
+    return 1 if ci["lo"] > 0 else (-1 if ci["hi"] < 0 else 0)
+
+
+def premise_verdict(result: dict, zones: dict | None = None, *, head: str = "logit") -> dict:
+    """Gate-2 summary. 'Concepts beat placebo' = the paired out-of-sample log-loss AND AUC differences (concepts better
+    than placebo) have fold-bootstrap CIs strictly above 0. 'Supported' additionally needs the concepts to beat the
+    context-only head (otherwise the signal is context in disguise)."""
+    comp = result["comparisons"][head]
+    pm_ = PRIMARY[head]
+    vs_p, vs_c = comp["concepts_vs_placebo"], comp["concepts_vs_context"]
+    beat = _excl_zero(vs_p[pm_]) > 0 and _excl_zero(vs_p["auc"]) > 0
+    adds = _excl_zero(vs_c[pm_]) > 0
+    hs = comp.get("hard_vs_soft_concepts")
+    if hs is None:
+        leak = "No hard (flag/state) concepts among the features, so the soft-vs-hard leakage gap could not be measured."
+    elif _excl_zero(hs[pm_]) < 0:
+        leak = (f"LEAKAGE WARNING: soft (continuous) concepts beat hard flags by {-hs[pm_]['delta']:.4f} ({pm_}, CI excludes 0). "
+                "The signal rides on continuous channels (distances, ages, scores) that can encode context; do not credit the hard concepts.")
+    else:
+        leak = (f"Hard concepts alone are as good as all concepts ({pm_} gap {hs[pm_]['delta']:+.4f}, CI includes 0 or favours hard): "
+                "no sign that continuous channels carry the signal. Soft-vs-hard on a linear head is only a first diagnostic.")
+    status = "supported" if beat and adds else ("beats_placebo_but_not_context" if beat else "not_supported")
+    out = {
+        "experiment": "P2.7 premise test (spec §10 exp 1 and 5)", "head": head, "status": status,
+        "concepts_beat_placebo": bool(beat), "concepts_add_over_context": bool(adds),
+        "effect": {"metric": pm_, "delta_concepts_over_placebo": vs_p[pm_]["delta"], "ci": [vs_p[pm_]["lo"], vs_p[pm_]["hi"]],
+                   "auc_delta": vs_p["auc"]["delta"], "auc_ci": [vs_p["auc"]["lo"], vs_p["auc"]["hi"]],
+                   "exp_R_delta": vs_p["exp_R"]["delta"], "exp_R_ci": [vs_p["exp_R"]["lo"], vs_p["exp_R"]["hi"]],
+                   "p_rank_vs_placebo_draws": vs_p["p_rank"], "n_placebo_draws": result["config"]["n_placebo"], "n_folds": vs_p[pm_]["n_folds"],
+                   "convention": "positive = concepts better (logloss/mse: placebo minus concepts)"},
+        "vs_context_only": {"delta": vs_c[pm_]["delta"], "ci": [vs_c[pm_]["lo"], vs_c[pm_]["hi"]]},
+        "concept_leakage_note": leak, "n_candidates": result["n_candidates"], "caveats": list(CAVEATS),
+    }
+    if zones is not None:
+        a = zones["all"]
+        out["zones"] = {"mean_R_real_minus_placebo": a["paired"]["mean_R"], "hit_rate_real_minus_placebo": a["paired"]["hit_rate"],
+                        "zones_beat_random": _excl_zero(a["paired"]["mean_R"]) > 0, "real": a["real"], "placebo": a["placebo"]}
+    return out
+
+
+def render_report(result: dict, verdict: dict, zones: dict | None = None) -> str:
+    f = lambda x: "n/a" if x is None else f"{x:+.4f}"  # noqa: E731
+    e = verdict["effect"]
+    L = ["# P2.7 premise test: concepts vs placebo", "",
+         f"**Status: {verdict['status']}** | concepts beat placebo: {verdict['concepts_beat_placebo']} | adds over context-only: "
+         f"{verdict['concepts_add_over_context']}", "",
+         f"- {result['n_candidates']} candidates, {len(result['folds'])} purged walk-forward folds, base rate (label=+1) {result['base_rate']:.3f}",
+         f"- {e['metric']} advantage over placebo: {f(e['delta_concepts_over_placebo'])}  CI [{f(e['ci'][0])}, {f(e['ci'][1])}]  ({e['convention']})",
+         f"- AUC advantage: {f(e['auc_delta'])}  CI [{f(e['auc_ci'][0])}, {f(e['auc_ci'][1])}]; expected-R advantage: {f(e['exp_R_delta'])}  "
+         f"CI [{f(e['exp_R_ci'][0])}, {f(e['exp_R_ci'][1])}]",
+         f"- rank among {e['n_placebo_draws']} placebo draws: p = {e['p_rank_vs_placebo_draws']:.3f}",
+         f"- vs context-only: {f(verdict['vs_context_only']['delta'])}  CI [{f(verdict['vs_context_only']['ci'][0])}, {f(verdict['vs_context_only']['ci'][1])}]",
+         f"- concept leakage: {verdict['concept_leakage_note']}", "", "## Variants (out-of-sample means over folds)", "",
+         "| variant | n features | logloss | auc | exp_R (selected) | n selected | mse |", "|---|---|---|---|---|---|---|"]
+    for k, v in result["variants"].items():
+        m = v["mean"]
+        L.append(f"| {k} | {v['n_features']} | " + " | ".join("n/a" if m.get(c) is None else f"{m[c]:.4f}" for c in ("logloss", "auc", "exp_R", "n_sel", "mse")) + " |")
+    L += ["", "## Placebo", "", f"{result['config']['placebo_method']} of the whole concept table, {result['config']['n_placebo']} draws "
+          "(marginals and autocorrelation preserved; alignment with price destroyed; context columns unshifted).", ""]
+    if zones is not None:
+        L += ["## FVG / OB vs matched random zones (net of executable-side spread)", "", "| set | n | fill rate | resolved | hit rate | mean R |", "|---|---|---|---|---|---|"]
+        for k in [k for k in zones if k not in ("config", "n_zones", "n_evaluated")]:
+            for side in ("real", "placebo"):
+                s = zones[k][side]
+                L.append(f"| {k}/{side} | {s['n']} | {s['fill_rate']} | {s['n_resolved']} | {s['hit_rate']} | {s['mean_R']} |")
+            p = zones[k]["paired"]
+            L.append(f"| {k}/paired real-placebo | | fill {f(p['fill_rate']['delta'])} | | hit {f(p['hit_rate']['delta'])} [{f(p['hit_rate']['lo'])}, {f(p['hit_rate']['hi'])}] "
+                     f"| R {f(p['mean_R']['delta'])} [{f(p['mean_R']['lo'])}, {f(p['mean_R']['hi'])}] |")
+        L += ["", f"Rules: {zones['config']}", ""]
+    L += ["## Caveats", ""] + [f"- {c}" for c in verdict["caveats"]]
+    return "\n".join(L) + "\n"
+
+
+def write_report(path: Path, result: dict, verdict: dict, zones: dict | None = None) -> Path:
+    """Markdown report at `path` plus the machine-readable verdict next to it (`<stem>.json`)."""
+    import json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_report(result, verdict, zones))
+    path.with_suffix(".json").write_text(json.dumps({"verdict": verdict, "result": result, "zones": zones}, indent=2, sort_keys=True, allow_nan=False))
+    return path
+
+
+def build_parser():
+    import argparse
+
+    p = argparse.ArgumentParser(description="P2.7 premise test on REAL development data (run only after Gate 1 is applied and P2.3 setups are merged).")
+    p.add_argument("--instrument", default="EUR_USD")
+    p.add_argument("--tf", default="M5")
+    p.add_argument("--start", type=dt.date.fromisoformat, required=True)
+    p.add_argument("--end", type=dt.date.fromisoformat, required=True)
+    p.add_argument("--candidates", type=Path, required=True, help="parquet of P2.3 candidates + P2.4 labels (label_candidates output)")
+    p.add_argument("--out", type=Path, default=Path("reports/premise/report.md"))
+    p.add_argument("--log", type=Path, default=None, help="trial log (default: the project trial log)")
+    p.add_argument("--n-placebo", type=int, default=20)
+    p.add_argument("--heads", default="logit,ridge")
+    p.add_argument("--seed", type=int, default=0)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Real-run entry point. Loads DEVELOPMENT bars through the guarded loader only (never a holdout/unseal)."""
+    from tcn_alpha.data import splits
+    from tcn_alpha.smc import suite
+
+    a = build_parser().parse_args(argv)
+    utc = dt.timezone.utc
+    start, end = (dt.datetime.combine(d, dt.time(), tzinfo=utc) for d in (a.start, a.end))
+    bars = splits.load_bars(a.instrument, a.tf, start, end, purpose="development")
+    res = suite.run_suite(bars, a.tf)
+    cands = pl.read_parquet(a.candidates)
+    cfg = PremiseConfig(n_placebo=a.n_placebo, heads=tuple(a.heads.split(",")), seed=a.seed)
+    out = run_premise_test(cands, res.features, bars, config=cfg, log_path=a.log or trials.default_log_path())
+    zones = zone_vs_random(zones_from_events(res.events), bars)
+    verdict = premise_verdict(out, zones, head=cfg.heads[0])
+    write_report(a.out, out, verdict, zones)
+    print(f"status={verdict['status']} report={a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
