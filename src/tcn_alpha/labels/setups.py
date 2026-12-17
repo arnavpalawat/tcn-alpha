@@ -152,7 +152,7 @@ class _S1:
     level_id: str
     level: float
     group: str
-    ltype: str
+    ltypes: tuple[str, ...]
     s0_at: dt.datetime
     kz: str | None
 
@@ -273,7 +273,8 @@ class _Gen:
                 continue
             s1 = pend[-1]
             self.pend[d] = []  # every pending sweep of this side is explained by this break
-            ob = next(((o, oa) for o, oa in obs if oa["break_event_id"] == r["event_id"]), None)
+            ob = next(((o, oa) for o, oa in obs if oa["break_event_id"] == r["event_id"]
+                       and json.loads(o["state"]).get("invalidated_at") is None), None)  # skip zones dead at birth
             lo, hi = s1.idx, i + 1
             ext = min(self.col["mid_l"][lo:hi]) if d > 0 else max(self.col["mid_h"][lo:hi])
             st = _Setup(d, s1, r["event_id"], i, bool(a["disp"]), ob[0] if ob and p.use_ob else None, i + p.s3_wait_bars, ext)
@@ -285,13 +286,19 @@ class _Gen:
         for kind, r, a in ev_at.get(ts, ()):
             if kind != "s1":
                 continue
-            d, g = -r["direction"], a["group"]  # breach below an SSL (direction -1) is the long side
-            lv = self.lv.get(a["level_id"])
+            d = -r["direction"]
+            grp, scl = tuple(a["groups"]), tuple(a["scales"])  # merged same-price sources, primary first
+            ok = [k for k, g in enumerate(grp) if g != "placebo" and (p.s1_groups is None or g in p.s1_groups)]
+            ok_sw = [k for k in ok if grp[k] != "swing" or scl[k] in p.s1_swing_scales]
             why = None
-            if g == "placebo" or (p.s1_groups is not None and g not in p.s1_groups):
+            if not ok:
                 why = "group"
-            elif g == "swing" and (lv is None or lv.scale not in p.s1_swing_scales):
+            elif not ok_sw:
                 why = "swing_scale"
+            k0 = ok_sw[0] if ok_sw else (ok[0] if ok else 0)  # primary preferred (sources are in precedence order)
+            g = grp[k0]
+            if why:
+                pass
             elif p.s1_min_pen_atr > 0 and not a["penetration_atr"] >= p.s1_min_pen_atr:
                 why = "penetration"
             elif p.s1_close_back and a["close_beyond"]:
@@ -302,7 +309,7 @@ class _Gen:
             if why:
                 self.funnel[f"s1_rejected:{why}"] += 1
                 continue
-            self.pend[d].append(_S1(r["event_id"], i, a["level_id"], r["price"], g, a["level_type"], self.state_since, self.kz[i]))
+            self.pend[d].append(_S1(r["event_id"], i, a["level_ids"][k0], r["price"], g, tuple(a["level_types"]), self.state_since, self.kz[i]))
             self.funnel["s1"] += 1
 
     def _zone(self, st: _Setup, i: int) -> bool:
@@ -429,7 +436,7 @@ class _Gen:
         # AMD: London sweeps the Asian extreme (Judas) and the S2 close is back beyond it (re-entry of the range).
         want = "asia_low" if d > 0 else "asia_high"
         back = (c["mid_c"][st.s2_idx] - s1.level) * d > 0
-        amd = s1.ltype == want and s1.kz == "london" and back
+        amd = want in s1.ltypes and s1.kz == "london" and back
         return {"slice_crt": crt, "slice_silver_bullet": sb, "slice_2022_model": m22, "slice_unicorn": uni, "slice_amd": amd}
 
     # ---- driver
