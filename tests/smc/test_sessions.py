@@ -1,5 +1,7 @@
 import datetime as dt
 import math
+import random
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pytest
@@ -97,7 +99,8 @@ def test_hand_checked_bar_with_open_distance():
 
 def test_trading_day_dow_rolls_at_1700_ny_and_open_not_available_early():
     f = day(utc(2024, 7, 7, 20, 55), n=4)  # Sun 16:55 NY .. 17:10 NY
-    assert f["sess_dow"].to_list() == [6, 0, 0, 0]  # 16:55 Sunday; from 17:00 NY it is Monday's FX day
+    # the bar closing exactly at 17:00 NY keeps its own (Sunday) day; Monday's FX day starts with the 17:05 close
+    assert f["sess_dow"].to_list() == [6, 6, 0, 0]
     g = day(utc(2024, 7, 9, 1, 0), n=3)  # 21:00 NY: opens of the new calendar day have not happened
     assert g["sess_dist_midnight_open_pips"].is_nan().all()
 
@@ -180,3 +183,77 @@ def test_news_tiers_are_parameters_and_match_news_features():
 
 def test_no_news_columns_without_events():
     assert not any(c.startswith("sess_news") for c in day(utc(2024, 7, 9, 0, 5), n=3).columns)
+
+
+# ----------------------------------------------------------------------------- Gate 1 fixes
+NYZ = ZoneInfo("America/New_York")
+
+
+def ny(y, m, d, hh, mm=0):
+    return dt.datetime(y, m, d, hh, mm, tzinfo=NYZ).astimezone(UTC)
+
+
+def weeks(sundays, minutes=60, seed=0):
+    """In-session-only bars: closes from Sun 17:00+tf to Fri 17:00 NY, one block per Sunday. Real-feed shape."""
+    rng, p, frames = random.Random(seed), 1.10, []
+    for sun in sundays:
+        start, fri = ny(sun.year, sun.month, sun.day, 17) + dt.timedelta(minutes=minutes), sun + dt.timedelta(days=5)
+        n = int((ny(fri.year, fri.month, fri.day, 17) - start).total_seconds() / 60 / minutes) + 1
+        ohlc = []
+        for _ in range(n):
+            o = p
+            p = o + rng.gauss(0, 0.0003)
+            ohlc.append((o, max(o, p) + abs(rng.gauss(0, 0.0001)), min(o, p) - abs(rng.gauss(0, 0.0001)), p))
+        frames.append(make_bars(ohlc, start=start, minutes=minutes))
+    return pl.concat(frames)
+
+
+# 5 weeks: US DST starts Sun Mar 10, UK on Sun Mar 31; Fri Mar 29 is the last FX day of March.
+SUNDAYS = [dt.date(2024, 3, d) for d in (3, 10, 17, 24, 31)]
+
+
+def h1_weeks():
+    return weeks(SUNDAYS)
+
+
+def test_dow_at_fx_day_close_keeps_its_day_in_session_bars():
+    f = run_detector(SessionFeatures("M5"), weeks(SUNDAYS[:1], 5)).features
+    dow = dict(zip(f["ts_close"].to_list(), f["sess_dow"].to_list()))
+    assert dow[ny(2024, 3, 3, 17, 5)] == 0  # Sunday-open bar: Monday's FX day
+    assert dow[ny(2024, 3, 4, 17)] == 0 and dow[ny(2024, 3, 4, 17, 5)] == 1  # Monday 17:00 close stays Monday
+    assert dow[ny(2024, 3, 8, 16, 55)] == 4 and dow[ny(2024, 3, 8, 17)] == 4  # Friday close is Friday, never 5
+    assert set(dow.values()) == {0, 1, 2, 3, 4}
+
+
+def test_multiweek_contract_dst_and_transition_days():
+    bars = h1_weeks()
+    assert_detector_contract(lambda: SessionFeatures("H1"), bars, n_trials=4)
+    res = run_detector(SessionFeatures("H1"), bars)
+    asia = {e.attrs["session_date"]: e for s in res.steps for e in s.events}
+    assert asia["2024-03-03"].known_at == ny(2024, 3, 4, 0) == utc(2024, 3, 4, 5)  # EST
+    assert asia["2024-03-10"].known_at == ny(2024, 3, 11, 0) == utc(2024, 3, 11, 4)  # first session after the US shift
+    assert asia["2024-03-10"].anchor_at == ny(2024, 3, 10, 20)
+    f = res.features
+    t = f["ts_close"].to_list()
+    first_london: dict = {}
+    for ts, v in zip(t, f["sess_kz_london"].to_list()):
+        if v:
+            first_london.setdefault(ts.date(), ts)
+    assert first_london[dt.date(2024, 3, 4)] == utc(2024, 3, 4, 7) and first_london[dt.date(2024, 3, 11)] == utc(2024, 3, 11, 6)
+    gap = dict(zip(t, f["sess_dst_gap"].to_list()))  # US on DST, UK not: Mar 10 .. Mar 31
+    assert (gap[ny(2024, 3, 8, 12)], gap[ny(2024, 3, 12, 12)], gap[ny(2024, 4, 2, 12)]) == (0, 1, 0)
+    rb = f.filter(pl.col("sess_in_rollover") == 1)
+    assert ny(2024, 3, 8, 17) in rb["ts_close"].to_list() and ny(2024, 3, 12, 17) in rb["ts_close"].to_list()
+
+
+def test_timeframe_guard_asian_range():
+    for tf in ("M1", "M5", "M15", "M30", "H1"):
+        SessionFeatures(tf)
+    for tf in ("H2", "H4", "D"):
+        with pytest.raises(ValueError, match="asian_range"):
+            SessionFeatures(tf)
+    with pytest.raises(ValueError):
+        SessionFeatures("X5")
+    d = SessionFeatures("H4", asian_range=False)  # opted out: no asian_range events, other features still produced
+    res = run_detector(d, weeks(SUNDAYS[:2], 240))
+    assert not [e for s in res.steps for e in s.events] and res.features["sess_dow"].n_unique() == 5
