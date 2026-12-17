@@ -1,6 +1,8 @@
 """Bars layer: S5 bid/ask candles -> M1, M5, M15, H1, H4, D, W bars (docs/smc-spec.md §1).
 
-data/bars/oanda/<INSTRUMENT>/<TF>/<YYYY>.parquet   bars whose ts_close falls in YYYY (UTC)
+data/bars/oanda/<INSTRUMENT>/<TF>/<YYYY>.parquet   bars with ts_close in [YYYY-01-01, YYYY+1-01-01) UTC
+(file year = ts_close.year, so no development/validation file ever holds a sealed-year bar;
+splits._file_year must agree)
 
 Conventions
 - Every bar is labeled by its CLOSE time `ts_close` (exclusive end, UTC). `ts_open` is informational.
@@ -130,7 +132,7 @@ def build_year(root: Path, instrument: str, year: int, granularity: str = "S5") 
     hi_ts = dt.datetime(year + 1, 1, 1, tzinfo=dt.timezone.utc)
     counts = {}
     for tf in TIMEFRAMES:
-        bars = make_bars(s5, tf).filter((pl.col("ts_close") > lo_ts) & (pl.col("ts_close") <= hi_ts))
+        bars = make_bars(s5, tf).filter((pl.col("ts_close") >= lo_ts) & (pl.col("ts_close") < hi_ts))
         path = bars_path(root, instrument, tf, year)
         path.parent.mkdir(parents=True, exist_ok=True)
         bars.write_parquet(path)
