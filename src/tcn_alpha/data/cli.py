@@ -85,6 +85,59 @@ def cmd_qa(args) -> int:
     for inst in args.instruments.split(","):
         summ = qa_report.run(data_dir(), inst, _years(args), args.gran)
         log(f"{inst}: QA over {summ.height} years -> {data_dir() / 'qa' / f'{inst}_{args.gran}.md'}")
+    if "EUR_USD" in args.instruments.split(","):
+        n = qa_report.news_check(data_dir(), "EUR_USD", args.gran).height
+        log(f"news schedule check over {n} events -> {data_dir() / 'qa' / 'news_EUR_USD.md'}")
+    return 0
+
+
+def _crosscheck_hours(args) -> list[dt.datetime]:
+    from tcn_alpha.data import crosscheck
+
+    weeks = crosscheck.sample_weeks(range(args.start.year, args.end.year + 1), until=args.end)
+    # Tuesday and Thursday of each seeded week: small enough to respect Dukascopy's throttling
+    days = [w + dt.timedelta(days=i) for w in weeks for i in (1, 3)] + [dt.date.fromisoformat(d) for d in args.extra_days]
+    return [dt.datetime(d.year, d.month, d.day, h, tzinfo=dt.timezone.utc) for d in sorted(set(days)) for h in range(24)]
+
+
+def cmd_duka(args) -> int:
+    from tcn_alpha.data import dukascopy
+
+    hours = _crosscheck_hours(args)
+    log(f"Dukascopy {args.symbol}: {len(hours)} hours requested at {args.rps}/s")
+    log(f"Dukascopy {args.symbol}: {dukascopy.download_hours(data_dir(), args.symbol, hours, rps=args.rps)}")
+    return 0
+
+
+def cmd_crosscheck(args) -> int:
+    import polars as pl
+
+    from tcn_alpha.data import bars, candles, crosscheck, dukascopy, qa
+
+    root, inst = data_dir(), args.instruments.split(",")[0]
+    hours = _crosscheck_hours(args)
+    ticks = []
+    for h in hours:
+        p = root / "external" / "dukascopy" / dukascopy.rel_path(args.symbol, h)
+        if p.exists():
+            ticks.append(dukascopy.decode(p.read_bytes(), args.symbol, h))
+    ref = dukascopy.to_m1(pl.concat(ticks))
+    lo, hi = min(hours).date(), max(hours).date() + dt.timedelta(days=1)
+    ours = bars.make_bars(candles.load(root, inst, args.gran, lo, hi), "M1").filter(pl.col("ts_close").is_in(ref["ts_close"]))
+    pip = qa.pip_size(inst)
+    summary, per_day = crosscheck.compare(ours, ref, pip)
+    shift, scores = crosscheck.best_shift(ours, ref, pip)
+    out = root / "qa"
+    per_day.write_parquet(out / f"crosscheck_{inst}_dukascopy_days.parquet")
+    lines = [f"# Cross-check — OANDA {inst} vs Dukascopy {args.symbol} (M1 mid close)", "",
+             f"Sample: one seeded random week per year plus extra days {args.extra_days}; {ref.height} reference minutes.", "",
+             f"**Clock alignment:** best shift {shift:+d} min (0 = clocks agree). Mean |diff| by shift: "
+             + ", ".join(f"{k:+d}: {v:.2f}" for k, v in scores.items() if v is not None), "", "## Summary", ""]
+    lines += [f"- {k}: {v}" for k, v in summary.items()]
+    lines += ["", "## Worst days", "", "| date | minutes | mean_abs_diff | minutes_over_threshold |", "|---|---|---|---|"]
+    lines += [f"| {r[0]} | {r[1]} | {r[2]:.2f} | {r[3]} |" for r in per_day.head(15).rows()]
+    (out / f"crosscheck_{inst}_dukascopy.md").write_text("\n".join(lines) + "\n")
+    log(f"crosscheck {inst}: shift {shift:+d}, {summary}")
     return 0
 
 
@@ -110,6 +163,15 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn, text in (("bars", cmd_bars, "build M1..W bars per year"), ("qa", cmd_qa, "write QA report")):
         sp = sub.add_parser(name, help=text)
         common(sp)
+        sp.set_defaults(fn=fn)
+
+    for name, fn, text in (("duka", cmd_duka, "download Dukascopy sample for cross-checks"),
+                           ("crosscheck", cmd_crosscheck, "compare OANDA M1 against Dukascopy sample")):
+        sp = sub.add_parser(name, help=text)
+        common(sp)
+        sp.add_argument("--symbol", default="EURUSD")
+        sp.add_argument("--extra-days", nargs="*", default=["2010-12-09", "2010-07-12", "2010-10-07"])
+        sp.add_argument("--rps", type=float, default=0.2)
         sp.set_defaults(fn=fn)
 
     args = p.parse_args(argv)

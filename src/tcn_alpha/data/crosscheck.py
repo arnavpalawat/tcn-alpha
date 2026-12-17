@@ -8,6 +8,9 @@ difference and at days where it is unusually large, not at exact equality.
 
 from __future__ import annotations
 
+import datetime as dt
+import random
+
 import polars as pl
 
 LARGE_DIFF_PIPS = 3.0
@@ -34,3 +37,28 @@ def compare(ours: pl.DataFrame, ref: pl.DataFrame, pip: float) -> tuple[dict, pl
         .sort("mean_abs_diff", descending=True)
     )
     return summary, per_day
+
+
+def best_shift(ours: pl.DataFrame, ref: pl.DataFrame, pip: float, shifts=range(-5, 6)) -> tuple[int, dict[int, float]]:
+    """Minute shift of `ref` that best matches `ours` (mean |diff|). Aligned clocks give 0."""
+    scores = {}
+    for s in shifts:
+        shifted = ref.with_columns(pl.col("ts_close").dt.offset_by(f"{s}m"))
+        summary, _ = compare(ours, shifted, pip)
+        scores[s] = summary["mean_abs_diff_pips"]
+    valid = {k: v for k, v in scores.items() if v is not None}
+    return min(valid, key=valid.get), scores
+
+
+def sample_weeks(years: range, until: dt.date, seed: int = 20261217) -> list[dt.date]:
+    """One Monday per year, chosen by a fixed seed (reproducible, not cherry-picked).
+    Only weeks fully closed before `until` and clear of the Christmas holidays qualify."""
+    rng = random.Random(seed)
+    out = []
+    for y in years:
+        mondays = [d for d in (dt.date(y, 1, 1) + dt.timedelta(days=i) for i in range(366))
+                   if d.year == y and d.weekday() == 0 and d + dt.timedelta(days=4) < dt.date(y, 12, 24)
+                   and d + dt.timedelta(days=5) <= until]
+        if mondays:
+            out.append(rng.choice(mondays))
+    return out
