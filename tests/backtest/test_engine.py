@@ -246,3 +246,131 @@ def test_order_validation():
         Order(side=1, units=1, sl=1.2, tp=1.1).validate()
     with pytest.raises(ValueError):
         Order(side=0, units=1).validate()
+
+
+# ---- runner: ledger, equity, determinism, look-ahead, guard, trial log ----------------------------
+import random  # noqa: E402
+
+from tcn_alpha.backtest.engine import load_data, run_backtest  # noqa: E402
+from tcn_alpha.data import splits  # noqa: E402
+from tcn_alpha.validation import trials  # noqa: E402
+
+
+def synth(n_bars, seed=7):
+    """Random-walk S5 bid/ask candles (60 per M5 bar) and the M5 bars aggregated from them."""
+    rng, mid, rows, bars = random.Random(seed), 1.1000, [], []
+    for i in range(n_bars):
+        cs = []
+        for k in range(60):
+            o = mid
+            pts = [o] + [o + rng.gauss(0, 0.00004) for _ in range(3)]
+            mid = pts[-1]
+            cs.append(s5(i, k, o, max(pts), min(pts), mid))
+        rows += cs
+        bars.append({"ts_open": T0 + i * M5, "ts_close": T0 + (i + 1) * M5,
+                     **{f"{s}_{k}": v for s in ("bid", "ask") for k, v in (
+                         ("o", cs[0][f"{s}_o"]), ("h", max(c[f"{s}_h"] for c in cs)),
+                         ("l", min(c[f"{s}_l"] for c in cs)), ("c", cs[-1][f"{s}_c"]))}})
+    return pl.DataFrame(bars), pl.DataFrame(rows)
+
+
+class Roller:
+    """Deterministic strategy: every 7th bar, if flat and nothing pending, alternate long/short."""
+
+    def __init__(self):
+        self.n = 0
+
+    def on_bar(self, b, broker):
+        self.n += 1
+        if self.n % 7 == 0 and not broker.positions() and not broker.pending_orders():
+            side = 1 if (self.n // 7) % 2 else -1
+            m = (b["bid_c"] + b["ask_c"]) / 2
+            broker.submit(Order(side=side, units=10_000, sl=m - side * 0.0006, tp=m + side * 0.0008))
+
+
+COSTS = dict(market=0.00002, stop=0.00004, limit=0.0, comm=0.5)
+
+
+def test_runs_are_deterministic_and_ledger_is_consistent():
+    bars, cs = synth(300)
+    r1 = run_backtest(bars, Roller(), s5=cs, cost_model=Costs(**COSTS))
+    r2 = run_backtest(bars, Roller(), s5=cs, cost_model=Costs(**COSTS))
+    assert r1.trades.height > 5 and r1.trades.equals(r2.trades) and r1.equity.equals(r2.equity)
+    t = r1.trades
+    assert (t["exit_ts"] >= t["entry_ts"]).all() and (t["entry_ts"] >= bars["ts_open"][0]).all()
+    assert (t["exit_bar_close"] >= t["entry_bar_close"]).all()
+    assert (t["entry_bar_close"] > bars["ts_close"][0]).all()  # nothing fills on the bar it was ordered at
+    pnl = (t["exit_price"] - t["entry_price"]) * t["side"] * t["units"] - t["commission"]
+    assert (pnl - t["pnl"]).abs().max() < 1e-9
+    assert (t["r_multiple"] - t["pnl"] / t["risk"]).abs().max() < 1e-12
+    assert set(t["tie_rule"]) <= {"none", "single_barrier", "s5_order", "s5_same_candle_stop_first",
+                                  "no_s5_stop_first", "s5_incomplete_stop_first"}
+    # equity: ends at initial balance + sum of net trade pnl (everything closed at the end)
+    assert r1.equity["equity"][-1] == pytest.approx(100_000 + t["pnl"].sum())
+    assert r1.equity.height == bars.height and r1.equity["ts_close"].equals(bars["ts_close"])
+    assert t["commission"].sum() == pytest.approx(0.5 * 2 * t.height)
+    rets = r1.returns()
+    assert len(rets) == bars.height
+    assert (1 + pl.Series(rets)).product() == pytest.approx(r1.equity["equity"][-1] / 100_000)
+    assert r1.daily_returns().height >= 1
+
+
+def test_open_trade_is_marked_on_executable_side_and_closed_at_end():
+    bars = [bar(0, 1.1, 1.1, 1.1, 1.1), bar(1, 1.1000, 1.1005, 1.0995, 1.1004)]
+    seen = []
+
+    class S:
+        def on_bar(self, b, broker):
+            if not seen:
+                broker.submit(Order(side=1, units=10_000))
+            seen.append(broker.account())
+
+    r = run_backtest(pl.DataFrame(bars), S(), initial_balance=1000.0)
+    assert seen[1].open_positions == 1 and seen[1].unrealized_pnl == pytest.approx((1.1004 - 1.1002) * 10_000)
+    assert r.trades["exit_reason"].to_list() == ["end_of_data"]
+    assert r.trades["exit_price"][0] == pytest.approx(1.1004) and r.trades["tie_rule"][0] == "none"
+    assert r.equity["equity"][-1] == pytest.approx(1000.0 + (1.1004 - 1.1002) * 10_000)
+
+
+def test_no_lookahead_truncation_and_future_corruption():
+    bars, cs = synth(300)
+    k = 150
+    cut = bars["ts_close"][k - 1]
+    full = run_backtest(bars, Roller(), s5=cs, cost_model=Costs(**COSTS), close_at_end=False)
+    trunc = run_backtest(bars.head(k), Roller(), s5=cs.filter(pl.col("ts") < cut),
+                         cost_model=Costs(**COSTS), close_at_end=False)
+    # corrupt EVERYTHING after the cut (bars and S5), keep the shapes
+    bad_b = bars.with_columns([pl.when(pl.col("ts_close") > cut).then(pl.col(c) + 0.05).otherwise(pl.col(c)).alias(c)
+                               for c in bars.columns if c.startswith(("bid_", "ask_"))])
+    bad_s = cs.with_columns([pl.when(pl.col("ts") >= cut).then(pl.col(c) - 0.05).otherwise(pl.col(c)).alias(c)
+                             for c in cs.columns if c.startswith(("bid_", "ask_"))])
+    corrupt = run_backtest(bad_b, Roller(), s5=bad_s, cost_model=Costs(**COSTS), close_at_end=False)
+    done = lambda r: r.trades.filter(pl.col("exit_bar_close") <= cut)  # noqa: E731
+    assert done(trunc).height > 2
+    assert done(full).equals(done(trunc)) and done(full).equals(done(corrupt))
+    assert full.equity.head(k).equals(trunc.equity) and full.equity.head(k).equals(corrupt.equity.head(k))
+
+
+def test_bars_must_be_ordered_and_sealed_dates_blocked(tmp_path):
+    bars, _ = synth(3)
+    with pytest.raises(ValueError):
+        run_backtest(bars.reverse(), Roller())
+    sealed = bars.with_columns((pl.col("ts_open") + dt.timedelta(days=3650)).alias("ts_open"),
+                               (pl.col("ts_close") + dt.timedelta(days=3650)).alias("ts_close"))
+    assert sealed["ts_close"][0] >= splits.SPLIT.sealed_start
+    with pytest.raises(splits.HoldoutViolation):
+        run_backtest(sealed, Roller())
+    with pytest.raises(splits.HoldoutViolation):
+        load_data("EURUSD", "M5", dt.datetime(2023, 6, 1, tzinfo=dt.timezone.utc),
+                  dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), "development", root=tmp_path)
+    with pytest.raises(splits.HoldoutViolation):
+        run_backtest(bars, Roller(), instrument="GBPUSD")
+
+
+def test_result_logs_as_trial(tmp_path):
+    bars, cs = synth(120)
+    r = run_backtest(bars, Roller(), s5=cs, cost_model=Costs(**COSTS))
+    rec = r.log("p22_synthetic", {"strategy": "roller", "every": 7}, log_path=tmp_path / "t.jsonl")
+    (got,) = trials.read_trials(log_path=tmp_path / "t.jsonl")
+    assert got == rec and len(got["returns"]) == bars.height
+    assert got["metrics"]["n_trades"] == r.trades.height and got["params"]["every"] == 7
