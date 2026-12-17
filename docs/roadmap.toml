@@ -1,0 +1,167 @@
+# smc-ml work-package map: the single source of truth for what can run concurrently.
+# Read by `scripts/brain wp ...` from the committed `main` version, so every branch sees one plan.
+# Narrative, roles and protocol: docs/ROADMAP.md. Live status lives in the brain (roadmap-state.json).
+#
+# Fields: id · phase · lane · title · deps (WP ids that must be MERGED to main first) ·
+# decisions (user decision keys that must be settled) · paths (claimed on start) · deliverable ·
+# kind = "work" (default) | "gate" (only the user approves; see ROADMAP.md §Gates)
+#
+# Rule: code for a later phase may start before an earlier gate; anything that CONSUMES gated
+# results (real-data conclusions) must list that gate in deps.
+
+[decisions]
+Q2 = "Data split: development / validation / sealed holdout years"
+D1 = "Order block definition"
+D2 = "Wick vs close for breaks and mitigation"
+D3 = "Detection prices: mid for geometry, bid/ask by side for breaches?"
+D4 = "Relevant swing for BOS/CHoCH, CHoCH flip timing, internal/external scales"
+D5 = "Day boundary and timezone (17:00 NY rollover?)"
+D6 = "Sweep labels confirmed with lag N?"
+D7 = "Killzone table and Asian range window"
+D8 = "Keep breakers / OTE, or drop for continuous pd_pos?"
+Q3 = "Account size, risk per trade, jurisdiction"
+Q4 = "Live kill criteria (drawdown / backtest divergence)"
+
+# ------------------------------------------------------------------ pre-phase
+[[wp]]
+id = "H.1"
+phase = -1
+lane = "integrator"
+title = "Merge pending branches into main; delete merged branches"
+deps = []
+paths = []
+deliverable = "main contains brain tooling, roadmap, env setup; stale branches gone"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 0: data
+[[wp]]
+id = "P0.1"
+phase = 0
+lane = "data"
+title = "Package scaffold: uv, Python 3.12, src/smc_ml, pytest, config/paths"
+deps = ["H.1"]
+paths = ["pyproject.toml", "src/smc_ml/__init__.py", "src/smc_ml/config.py", "tests/conftest.py"]
+deliverable = "`uv run pytest` green; shared data/ and .env paths in config"
+
+[[wp]]
+id = "P0.2"
+phase = 0
+lane = "data"
+title = "OANDA S5 bid/ask downloader: raw store + manifest (EURUSD 2010→, GBPUSD, USDJPY)"
+deps = ["P0.1"]
+paths = ["src/smc_ml/data/oanda.py", "src/smc_ml/data/download.py", "tests/data"]
+deliverable = "Resumable download into data/raw with a manifest; throttled client"
+
+[[wp]]
+id = "P0.3"
+phase = 0
+lane = "data"
+title = "Decode raw S5 to Parquet + QA report (gaps, spikes, weekends, DST)"
+deps = ["P0.2"]
+paths = ["src/smc_ml/data/decode.py", "src/smc_ml/data/qa.py", "reports/data-qa"]
+deliverable = "Partitioned S5 Parquet; QA report in reports/data-qa"
+
+[[wp]]
+id = "P0.4"
+phase = 0
+lane = "data"
+title = "Bar builder: bid/ask/mid OHLC + spread, M1…W, close-labelled, FX-day aligned, ATR"
+deps = ["P0.1"]
+decisions = ["D3", "D5"]
+paths = ["src/smc_ml/data/bars.py", "tests/data/test_bars.py"]
+deliverable = "Bar schema published to brain Contracts; builder tested on synthetic S5"
+
+[[wp]]
+id = "P0.5"
+phase = 0
+lane = "data"
+title = "Cross-source spot check vs Dukascopy/HistData (user downloads samples manually)"
+deps = ["P0.3"]
+paths = ["src/smc_ml/data/crosscheck.py", "reports/crosscheck"]
+deliverable = "Price/spread difference report on sampled weeks"
+
+[[wp]]
+id = "P0.6"
+phase = 0
+lane = "data"
+title = "Spread profile by minute of day and DST regime (spec exp. 3, validates T3)"
+deps = ["P0.3", "P0.4", "P0.8"]
+paths = ["src/smc_ml/data/spread_profile.py", "reports/spread"]
+deliverable = "Median/p90/p99 spread by UTC minute per DST regime"
+
+[[wp]]
+id = "P0.7"
+phase = 0
+lane = "data"
+title = "News v1: fixed schedule of NFP, CPI, FOMC, ECB (2010→)"
+deps = ["P0.1"]
+paths = ["src/smc_ml/data/news.py", "data_static/news"]
+deliverable = "Event table (UTC) with tz-correct release times"
+
+[[wp]]
+id = "P0.8"
+phase = 0
+lane = "validation"
+title = "Data splits + holdout guard (loaders refuse sealed dates)"
+deps = ["P0.1"]
+decisions = ["Q2"]
+paths = ["src/smc_ml/data/splits.py", "tests/data/test_splits.py"]
+deliverable = "Split definition in Contracts; every loader goes through the guard"
+
+[[wp]]
+id = "G0"
+phase = 0
+lane = "integrator"
+title = "Gate 0: data QA, cross-source difference, spread profile reviewed"
+deps = ["P0.3", "P0.5", "P0.6", "P0.7"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
+# ------------------------------------------------------------------ phase 3: harness (runs early, in parallel)
+[[wp]]
+id = "P3.1"
+phase = 3
+lane = "validation"
+title = "Trial log: every experiment/parameter variant recorded (feeds DSR/PBO)"
+deps = ["P0.1"]
+paths = ["src/smc_ml/validation/trials.py", "tests/validation/test_trials.py"]
+deliverable = "Append-only trial log API used by all experiments"
+
+[[wp]]
+id = "P3.2"
+phase = 3
+lane = "validation"
+title = "Purged + embargoed walk-forward CV, sample-uniqueness weights"
+deps = ["P0.8"]
+paths = ["src/smc_ml/validation/cv.py", "tests/validation/test_cv.py"]
+deliverable = "Fold generator respecting label overlap and the holdout guard"
+
+[[wp]]
+id = "P3.3"
+phase = 3
+lane = "validation"
+title = "Deflated Sharpe, PBO (CSCV), SPA vs random-entry / flat"
+deps = ["P3.1"]
+paths = ["src/smc_ml/validation/stats.py", "tests/validation/test_stats.py"]
+deliverable = "Stat functions with reference-value tests"
+
+[[wp]]
+id = "P3.4"
+phase = 3
+lane = "validation"
+title = "Harness verification on synthetic known-edge / no-edge data"
+deps = ["P3.2", "P3.3"]
+paths = ["src/smc_ml/validation/synthetic.py", "tests/validation/test_harness.py", "reports/harness"]
+deliverable = "Report: harness detects planted edge, rejects none"
+
+[[wp]]
+id = "G3"
+phase = 3
+lane = "integrator"
+title = "Gate 3: harness verified"
+deps = ["P3.4"]
+paths = []
+deliverable = "User approval"
+kind = "gate"
+
