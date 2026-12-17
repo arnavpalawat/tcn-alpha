@@ -1,9 +1,10 @@
 # SMC detector spec (v0, draft)
 
-> **Status:** draft v0.1, 2026-12-17 (v0.1: data source switched to OANDA S5 bid/ask candles). This is the build spec `docs/PLAN.md` asks for: causal, parameterized
+> **Status:** v0.2, 2026-12-17 (v0.1: data source switched to OANDA S5 bid/ask candles; v0.2: user decisions D1–D8 settled). This is the build spec `docs/PLAN.md` asks for: causal, parameterized
 > rules for every SMC detector, label and concept neuron. It is distilled from `research/smc/` (ranking
-> in `research/smc/README.md`, evidence and sources in files 01–06). **Defaults marked `PENDING Dn` are
-> proposals until the user settles decision Dn (§9).** Change this file when a decision lands and
+> in `research/smc/README.md`, evidence and sources in files 01–06). **All user decisions D1–D8 and Q2 are
+> settled (§9; brain decisions, 2026-12-17).** Numeric parameters still marked "proposed" are
+> defaults to be tuned on the development window and logged as trials. Change this file when a decision lands and
 > announce it in the brain, because detectors, labels and neurons all depend on it.
 
 ## 0. Read this first
@@ -24,12 +25,12 @@
 | Item | Rule |
 |---|---|
 | Time key | Store raw UTC timestamps. Derive all session features with a tz database (`zoneinfo`): `America/New_York` for ICT windows, `Europe/London` for London-clock features. **Never fixed UTC offsets.** |
-| FX day | 17:00 NY → 17:00 NY (rollover; 21:00 UTC in US summer, 22:00 UTC in winter). Week: Sun 17:00 NY → Fri 17:00 NY. `PENDING D5` |
+| FX day | 17:00 NY → 17:00 NY (rollover; 21:00 UTC in US summer, 22:00 UTC in winter). Week: Sun 17:00 NY → Fri 17:00 NY. (d-dc39) |
 | Source data | OANDA v20 **S5 bid/ask candles** (EURUSD 2010→; GBPUSD/USDJPY for concept pretraining only, decision d-84a9). S5 is the finest resolution we have: anything this spec calls "tick-level" means S5. Dukascopy/HistData are QA cross-checks only. |
 | Bars | Built from S5 by `src/smc_ml/data/bars.py`: M1, M5, M15, H1, H4, D, W, labeled by **close** time (`ts_close`, UTC). M1–H1 are UTC buckets; H4/D/W follow the NY clock and the 17:00 NY FX day. `mid_h`/`mid_l` are approximations (max/min of per-S5 (bid+ask)/2). Gaps are never filled. |
-| Price series | Geometry (swings, FVG, OB, structure) uses **mid**. Level breaches, sweeps and fills are tested on the **executable side**: BSL / buy fills on the **ask**, SSL / sell fills on the **bid**. Spread is a first-class column. `PENDING D3` |
+| Price series | Geometry (swings, FVG, OB, structure) uses **mid**. Level breaches, sweeps and fills are tested on the **executable side**: BSL / buy fills on the **ask**, SSL / sell fills on the **bid**. Spread is a first-class column. (d-e3d1) |
 | Volatility unit | `ATR(14)` on the same timeframe. When ATR qualifies a bar's *own* event (displacement, sweep depth), use `ATR[t-1]`. Express all distances and sizes in ATR units, plus pips where cost matters. |
-| Break test | Close-based (`close` beyond the level) is the default for BOS/CHoCH and invalidation. Wick-based variants are separate columns. `PENDING D2` |
+| Break test | Close-based (`close` beyond the level) is the default for BOS/CHoCH and invalidation. Wick-based variants are separate columns. Touched/mitigated count on a wick (d-0702). |
 | HTF join | An LTF row at time t may only see HTF bars whose close time is ≤ t (the last **completed** bar). Never join the forming bar. |
 | Parameters | Chosen on the development window only, then frozen. Every variant tried is logged as a trial (feeds DSR/PBO). |
 
@@ -72,9 +73,8 @@ Tier comes from research/smc/README.md. Role is how the concept enters the syste
 | Composite setups (sweep→CHoCH→OB/FVG, CRT, Silver Bullet, 2022 model, unicorn, AMD) | B–C | Setup generator stages and **evaluation slices**, never neurons |
 | OTE 62–79%, breaker, IFVG, BPR, inducement, MSS, Judas, PD-array matrix, other blocks, weekly profiles, macros | C | Do not build. Derive later only if an ablation shows gain. |
 
-> **Tension with PLAN §1:** PLAN lists "order blocks / breakers" and "premium/discount/OTE" in scope.
-> The research rates breakers and OTE tier C (no evidence, poorly definable). This spec keeps OB and
-> continuous `pd_pos`, and drops breakers and OTE bins. The user should confirm.
+> **Resolved (d-309d):** breakers and OTE bins are dropped from scope; OB and continuous `pd_pos` +
+> retracement depth are kept. This supersedes PLAN §1's breaker/OTE scope.
 
 ## 3. Dependency order
 
@@ -103,14 +103,14 @@ swing_high(t): high[c] >  max(high[c-n .. c-1]) and high[c] >= max(high[c+1 .. t
 swing_low(t):  low[c]  <  min(low[c-n .. c-1])  and low[c]  <= min(low[c+1 .. t])
 known_at = t ; anchor_at = c ; price = high[c] / low[c]
 ```
-- Params: `n_int` (internal) proposed 3 and `n_ext` (external) proposed 15 on M5. `PENDING D4` (scale pair). Tie rule: strict on the left, non-strict on the right (fixed above).
+- Params: `n_int=3` (internal) and `n_ext=15` (external) on M5, scale set per TF (d-442d). Tie rule: strict on the left, non-strict on the right (fixed above).
 - Lag: exactly n bars. Alternation cleanup (two same-type pivots in a row) must be incremental and emitted as an event, never retroactive.
 - Optional ATR-magnitude zigzag variant (tier B): a state machine that confirms when price retraces `k·ATR` from the running extreme. Never use a library zigzag over the whole array.
 
 ### D2. Structure state
 - `state ∈ {bull, bear, range}`, updated only on swing-confirmation or break events.
 - Convention A (swing sequence): bull if the last two confirmed highs and lows both ascend, bear if both descend, otherwise carry the previous state.
-- Convention B (break-driven): flipped by CHoCH (D3). **Proposed: B for the neuron label, A logged as an attribute.** `PENDING D4`
+- Convention B (break-driven): flipped by CHoCH (D3). **Decided: B for the neuron label (CHoCH flips state immediately, d-442d); A logged as an attribute.**
 - Computed per scale (int/ext) and per TF (entry TF, H1, H4).
 
 ### D3. BOS / CHoCH
@@ -124,7 +124,7 @@ CHoCH_bull(t) : mirror
 known_at = t (break bar close); each swing level can be broken once
 attrs: level, swing anchor_at, break_margin_atr, displacement_score (D4) at t
 ```
-- Which swing counts and when CHoCH flips the state: `PENDING D4`. Proposed: protected swing as above, and immediate flip.
+- Decided (d-442d): BOS breaks the last unbroken confirmed swing; CHoCH breaks the protected swing; the state flips immediately.
 - A wick through a level that closes back inside is a **sweep** (D7), not a BOS.
 
 ### D4. Displacement
@@ -147,7 +147,7 @@ An append-only registry. Each level carries `type, side (BSL above / SSL below),
 | Type | Rule | created_at |
 |---|---|---|
 | PDH/PDL, PWH/PWL, PMH/PML | High/low of the last **completed** day/week/month (FX day, §1) | Period close |
-| Session H/L | Asia 20:00–00:00 NY (`PENDING D7`), London 02:00–05:00 NY, NY AM 07:00–10:00 NY. Running extremes are a separate `*_running` column | Session close |
+| Session H/L | Asia 20:00–00:00 NY (d-c493), London 02:00–05:00 NY, NY AM 07:00–10:00 NY. Running extremes are a separate `*_running` column | Session close |
 | Round numbers | Grid `k·0.0050`. `is_00` when k is even. Stop zone = 5–10 pips beyond | Static |
 | Placebo grid | Same machinery at 17-pip spacing with an offset, for ablation only | Static |
 | Swing levels | Confirmed D1 pivots | Pivot `known_at` |
@@ -164,7 +164,7 @@ failed_breakout   : close[t] > L and close[t+j] < L for some j<=N   known_at = t
 held_breakout     : close[t] > L and no close back inside within N  known_at = t+N
 attrs: penetration_atr, bars_beyond, time_beyond (from S5 candles, 5 s resolution), level type
 ```
-- Proposed `N=3` bars on the entry TF. `PENDING D6` (whether lag-N labels are acceptable).
+- `N=3` entry-TF bars (d-87cd): the resolved class is a delayed training target only, never a live input.
 - The live neuron must predict the outcome **at bar t** from information up to t. The resolved class is a *delayed target*, never an input.
 - One sweep neuron stands in for spring/upthrust, CRT candle 2, Turtle Soup and the 2022-model sweep stage.
 
@@ -183,14 +183,14 @@ fill state (running, bars > known_at only):
 - Tag each gap with its TF, and detect when an M5 gap sits inside an H1 gap so the same event is not counted twice.
 
 ### D9. Order block + mitigation
-Proposed definition (structure-break-linked): `PENDING D1`
+Definition (structure-break-linked, d-9892):
 ```
 at bar c where BOS/CHoCH fires (D3):
  bull OB = last down-close candle in (swing_anchor, c-1]  (bear mirrors)
  zone = full range of that candle (body-only as an attr)
  known_at = c   (placed in the past, knowable only at the break)
  attrs: disp_score of the impulse, fvg_left (any D8 gap in (ob, c]), liquidity_taken (OB low swept a registry level)
-mitigation state (running): touched (wick, PENDING D2) / mitigated_close / invalidated (close beyond far edge)
+mitigation state (running): touched (wick, d-0702) / mitigated_close / invalidated (close beyond far edge)
 ```
 - Keep `disp`, `fvg_left` and `liquidity_taken` as separate attributes, not a baked-in "valid OB" flag. They are collinear, and stacking them made results worse in the one test.
 - FX tick volume (OANDA S5 `volume`) counts quote updates, so do not use volumetric OB variants.
@@ -208,7 +208,7 @@ mitigation state (running): touched (wick, PENDING D2) / mitigated_close / inval
 | NY PM KZ 13:30–16:00 | 18:30–21:00 | 17:30–20:00 |
 | 8:30 data / midnight open / 17:00 roll | 13:30 / 05:00 / 22:00 | 12:30 / 04:00 / 21:00 |
 
-(The UTC columns are arithmetic. Compute them with tz conversion, not from this table.) Sources disagree by 30–90 minutes on window edges, so the killzone table to freeze is `PENDING D7`.
+(The UTC columns are arithmetic. Compute them with tz conversion, not from this table.) Sources disagree by 30–90 minutes on window edges, so the user froze the table above (d-c493): Asia 20:00–00:00, London 02:00–05:00, NY AM 07:00–10:00, London close 10:00–12:00, NY PM 13:30–16:00 NY.
 - Features: sin/cos of minute-of-day in **both** NY time and UTC, day of week, killzone one-hot, minutes since and until the next boundary, a US/EU DST-gap-week flag, midnight-open and 8:30-open distances, a 4pm London fix window flag with a month-end flag.
 - News: a point-in-time calendar. `time_to_next_event`, `time_since_event`, `in_blackout` (tiered windows calibrated from our own S5 spreads). Surprise values are excluded.
 - Rollover: `in_rollover` (around 17:00 NY), a hard blackout for entries.
@@ -253,9 +253,13 @@ S0 htf_state==bull (D5)  ->  S1 SSL sweep (D7, wick or failed breakout)
 - **Class imbalance:** most bars have no active concept. Use class weights or "event within k bars" soft labels for rare events (CHoCH, sweep).
 - **Redundancy:** FVG, displacement and BOS co-fire. Check the concept correlation matrix, and group or penalize so they do not become three neurons for one thing.
 
-## 9. Open decisions (user)
+## 9. Decisions (settled by the user, 2026-12-17)
 
-| ID | Decision | Proposed default | Affects |
+All accepted as proposed. Brain ids: D1 d-9892 · D2 d-0702 · D3 d-e3d1 · D4 d-442d · D5 d-dc39 ·
+D6 d-87cd · D7 d-c493 · D8 d-309d · Q2 split d-cd2c (dev 2010–2021, validation 2022–2023, sealed
+2024–2026, opened once after Gate 4).
+
+| ID | Decision | Decided | Affects |
 |---|---|---|---|
 | D1 | Order block definition | Structure-break-linked (D9) | D9, S3 |
 | D2 | Wick vs close for breaks and mitigation | Close for BOS/CHoCH/invalidation; wick for "touched" | D3, D8, D9 |
