@@ -29,11 +29,14 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 import numpy as np
 import polars as pl
 
-from tcn_alpha.backtest.broker import Account, Fill, FillCallback, Order, Position
+from tcn_alpha import config
+from tcn_alpha.backtest.broker import Account, Broker, Fill, FillCallback, Order, Position
+from tcn_alpha.data import candles, splits
 
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
 _US = dt.timedelta(microseconds=1)
@@ -293,3 +296,106 @@ class SimBroker:
         if fills:
             self.equity_curve[-1] = (bar["ts_close"], self.balance)
         return fills
+
+
+# ---- runner ---------------------------------------------------------------------------------------
+class Strategy(Protocol):
+    def on_bar(self, bar: Mapping, broker: Broker) -> None:
+        """Called after bar t closed (and after the broker processed it). Orders fill from t+1."""
+
+
+LEDGER_SCHEMA = {
+    "trade_id": pl.Utf8, "position_id": pl.Utf8, "order_id": pl.Utf8, "tag": pl.Utf8, "side": pl.Int8,
+    "units": pl.Float64, "entry_ts": pl.Datetime("us", "UTC"), "entry_price": pl.Float64,
+    "exit_ts": pl.Datetime("us", "UTC"), "exit_price": pl.Float64, "exit_reason": pl.Utf8,
+    "sl": pl.Float64, "tp": pl.Float64, "gross_pnl": pl.Float64, "slippage_cost": pl.Float64,
+    "commission": pl.Float64, "pnl": pl.Float64, "risk": pl.Float64, "tie_rule": pl.Utf8,
+    "entry_bar_close": pl.Datetime("us", "UTC"), "exit_bar_close": pl.Datetime("us", "UTC"),
+}
+
+
+@dataclass
+class BacktestResult:
+    """`trades`: ledger (one row per closed trade, `r_multiple` = pnl / initial risk, null without SL;
+    pnl is net of slippage-in-price and commission). `equity`: (ts_close, equity) per bar, marked on the
+    executable side. `rejected`: orders refused at fill time."""
+
+    trades: pl.DataFrame
+    equity: pl.DataFrame
+    initial_balance: float
+    rejected: list
+
+    def returns(self) -> list[float]:
+        """Per-bar simple returns of the equity curve (first bar vs the initial balance)."""
+        eq = [self.initial_balance, *self.equity["equity"].to_list()]
+        return [b / a - 1.0 for a, b in zip(eq, eq[1:])]
+
+    def daily_returns(self) -> pl.DataFrame:
+        """Equity compounded to UTC days: columns date, ret."""
+        d = self.equity.group_by(pl.col("ts_close").dt.date().alias("date"), maintain_order=True).agg(
+            pl.col("equity").last())
+        prev = d["equity"].shift(1).fill_null(self.initial_balance)
+        return d.select("date", (pl.col("equity") / prev - 1.0).alias("ret"))
+
+    def metrics(self) -> dict:
+        t, eq = self.trades, self.equity["equity"]
+        peak = eq.cum_max() if eq.len() else eq
+        r = t["r_multiple"].drop_nulls()
+        return {
+            "n_trades": t.height,
+            "net_pnl": float(t["pnl"].sum()) if t.height else 0.0,
+            "total_r": float(r.sum()) if r.len() else 0.0,
+            "win_rate": float((t["pnl"] > 0).mean()) if t.height else 0.0,
+            "commission": float(t["commission"].sum()) if t.height else 0.0,
+            "slippage_cost": float(t["slippage_cost"].sum()) if t.height else 0.0,
+            "final_equity": float(eq[-1]) if eq.len() else self.initial_balance,
+            "max_drawdown": float(((peak - eq) / peak).max()) if eq.len() else 0.0,
+        }
+
+    def log(self, experiment: str, params: Mapping, *, folds=None, log_path=None) -> dict:
+        """Append this run to the trial log (validation.trials.log_trial) with per-bar returns."""
+        from tcn_alpha.validation import trials
+
+        return trials.log_trial(experiment, {**params, "initial_balance": self.initial_balance}, folds=folds,
+                                returns=self.returns(), metrics=self.metrics(), log_path=log_path)
+
+
+def run_backtest(
+    bars: pl.DataFrame, strategy: Strategy, *, s5: pl.DataFrame | None = None, cost_model=None,
+    initial_balance: float = 100_000.0, close_at_end: bool = True, purpose: str = "development",
+    instrument: str = "EURUSD", token=None,
+) -> BacktestResult:
+    """Replay `bars` (ts_close order) through a SimBroker, calling `strategy.on_bar` after each bar.
+    Data passes the sealed-holdout guard here too; prefer `load_data` for real data."""
+    splits.guard(bars, purpose, instrument=instrument, token=token)
+    if s5 is not None:
+        splits.guard(s5, purpose, instrument=instrument, token=token, time_cols=("ts",))
+    if bars.height == 0:
+        raise ValueError("no bars")
+    if not bars["ts_close"].is_sorted() or bars["ts_close"].n_unique() != bars.height:
+        raise ValueError("bars must be sorted by strictly increasing ts_close")
+    broker = SimBroker(cost_model, s5, initial_balance)
+    last = None
+    for last in bars.iter_rows(named=True):
+        broker.on_bar(last)
+        strategy.on_bar(last, broker)
+    if close_at_end:
+        broker.finalize(last)
+    trades = pl.DataFrame(broker.trades, schema=LEDGER_SCHEMA).with_columns(
+        (pl.col("pnl") / pl.col("risk")).alias("r_multiple"))
+    equity = pl.DataFrame(broker.equity_curve, schema={"ts_close": pl.Datetime("us", "UTC"),
+                                                       "equity": pl.Float64}, orient="row")
+    return BacktestResult(trades, equity, float(initial_balance), broker.rejected)
+
+
+def load_data(instrument: str, tf: str, start: dt.datetime, end: dt.datetime | None, purpose: str, *,
+              token=None, root=None) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Bars and S5 candles for [start, end), loaded only through the sealed-holdout guard."""
+    bars = splits.load_bars(instrument, tf, start, end, purpose, token=token, root=root)
+    if end is None:
+        end = splits.SPLIT.sealed_start if token is None else dt.datetime(2100, 1, 1, tzinfo=dt.timezone.utc)
+    splits.guard((start, end - _US), purpose, instrument=instrument, token=token)
+    end_date = (end + dt.timedelta(days=1)).date() if end.time() != dt.time(0) else end.date()
+    s5 = candles.load(root or config.data_dir(), instrument, "S5", start.date(), end_date)
+    s5 = s5.filter((pl.col("ts") >= start) & (pl.col("ts") < end))
+    return bars, splits.guard(s5, purpose, instrument=instrument, token=token, time_cols=("ts",))
