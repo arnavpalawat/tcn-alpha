@@ -75,12 +75,15 @@ def test_update_before_event_known_at_raises(bars):
         build_figure(bars, ev(bars), START, END, "M15", state_updates=upd([("z1", c[10], {"mitigated_at": c[12]})]))
 
 
-def test_cli_state_updates(bars, tmp_path):
+def test_cli_state_updates(tmp_path):
+    from .conftest import make_bars  # development-era dates: the CLI guards --bars files
+
+    bars = make_bars(t0=dt.datetime(2015, 3, 9, tzinfo=UTC))
     c = bars["ts_close"].to_list()
     bars.write_parquet(tmp_path / "b.parquet")
     ev(bars).write_parquet(tmp_path / "e.parquet")
     upd([("z1", c[25], {"mitigated_at": c[25]})]).write_parquet(tmp_path / "u.parquet")
     out = tmp_path / "o.html"
-    assert main(["--tf", "M15", "--start", "2026-03-09", "--end", "2026-03-09T12:00", "--bars", str(tmp_path / "b.parquet"),
+    assert main(["--tf", "M15", "--start", "2015-03-09", "--end", "2015-03-09T12:00", "--bars", str(tmp_path / "b.parquet"),
                  "--events", str(tmp_path / "e.parquet"), "--state-updates", str(tmp_path / "u.parquet"), "--out", str(out)]) == 0
     assert out.exists()
