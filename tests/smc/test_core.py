@@ -172,6 +172,26 @@ def test_run_detector_tables():
     assert r.events.height == int(r.features["up"].sum())
 
 
+class NullThenNaN(Detector):
+    """Feature is None for 150 bars (> polars' default 100-row schema inference), then NaN, then a float."""
+
+    name = "nullnan"
+
+    def __init__(self) -> None:
+        super().__init__("M5")
+        self.i = -1
+
+    def _step(self, bar):
+        self.i += 1
+        return Step(features={"x": None if self.i < 150 else (float("nan") if self.i < 160 else 1.5), "y": 1})
+
+
+def test_run_detector_features_survive_long_null_prefix_then_nan():
+    r = run_detector(NullThenNaN(), random_bars(200, seed=1))
+    x = r.features["x"]
+    assert x.dtype == pl.Float64 and x.null_count() == 150 and x.is_nan().sum() == 10 and x[-1] == 1.5
+
+
 def test_join_uses_known_at_only():
     bars = make_bars([(1, 2, 0, 1)] * 4)
     pivot = pl.DataFrame({"event_id": ["p"], "known_at": [bars["ts_close"][2]], "anchor_at": [bars["ts_close"][0]],

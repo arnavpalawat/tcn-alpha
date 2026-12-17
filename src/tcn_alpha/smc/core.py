@@ -174,7 +174,9 @@ def run_detector(detector: Detector, bars: pl.DataFrame) -> RunResult:
     """Batch convenience: feed `bars` through `detector` bar by bar (same code path as live)."""
     steps = detector.update_many(bars)
     dtype = bars.schema["ts_close"]
-    feats = pl.DataFrame([{"ts_close": t, **s.features} for t, s in zip(bars["ts_close"], steps)]) if steps else pl.DataFrame({"ts_close": []})
+    # infer_schema_length=None: a feature that is None/NaN for a long prefix must not fix the dtype from the first rows
+    feats = (pl.DataFrame([{"ts_close": t, **s.features} for t, s in zip(bars["ts_close"], steps)], infer_schema_length=None)
+             if steps else pl.DataFrame({"ts_close": []}))
     if steps:
         feats = feats.with_columns(pl.col("ts_close").cast(dtype))
     return RunResult(

@@ -123,3 +123,10 @@ def test_contract_swing_levels_and_defaults():
                                                      groups={"swing"}), bars, n_trials=8)
     assert_detector_contract(lambda: SweepDetector("M5", equal_levels=EqualLevels("M5", c=0.6, s=4)), bars, n_trials=8)
     assert_detector_contract(lambda: SweepDetector("M5"), bars, n_trials=6)
+
+
+def test_default_sweep_registry_owns_swings_and_breaches_swing_levels():
+    bars = random_bars(900, seed=4, sigma=0.0006)
+    res = run_detector(SweepDetector("M5"), bars)
+    sw = [e for s in res.steps for e in s.events if e.attrs["group"] == "swing"]
+    assert sw and all(e.attrs["level_type"] in ("swing_high", "swing_low") for e in sw)

@@ -80,7 +80,7 @@ class SweepDetector(Detector):
         if N < 1 or k < 1:
             raise ValueError("N and k must be >= 1")
         if registry is None and equal_levels is None:
-            registry, equal_levels = LevelRegistry(tf, pip=pip), EqualLevels(tf, pip=pip)
+            registry, equal_levels = LevelRegistry(tf, pip=pip, swings="own"), EqualLevels(tf, pip=pip)
         self.N, self.k, self.pip = N, k, pip
         self._groups = None if groups is None else frozenset(groups)
         self._sources = [s for s in (registry, equal_levels) if s is not None]

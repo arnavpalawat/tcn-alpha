@@ -78,7 +78,7 @@ class Leaky(Detector):
 
 def test_t1_truncation_catches_leaky_and_passes_causal():
     msg = suite.t1_truncation(lambda bars: Leaky(bars), BARS, k=10)
-    assert msg is not None and "features differ" in msg
+    assert msg is not None and "T1 violated" in msg and "features" in msg
     assert suite.t1_truncation(lambda: DETECTORS["swings"]("M5"), BARS, k=4) is None
     out = suite.t1_spot_check(BARS.head(300), "M5", ["fvg", "sweep"], k=2)
     assert set(out) == {"fvg", "sweep"} and all(v["ok"] for v in out.values())

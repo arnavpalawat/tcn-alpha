@@ -4,29 +4,31 @@ Gate 1 = "T1-T6 pass; the user signs off detector output on charts". Generated b
 (`src/tcn_alpha/smc/suite.py`). Real data: EUR_USD development years only, loaded through
 `splits.load_bars(purpose="development")`; only **2010** bars exist locally, so this pack is 2010-03-01..2010-03-15 (2 weeks, 12 bar-days incl. two Sunday evenings).
 
-**NOT INCLUDED YET: HTF alignment (`tcn_alpha.smc.htf.HTFAlignment`) and order blocks (`tcn_alpha.smc.orderblock.OrderBlocks`).** `suite.DETECTORS` picks them up automatically once those modules import. T2 (HTF join) is pending P1.C3 and has no test yet.
+All 11 detectors are included: the 9 original plus HTF alignment (`htf`) and order blocks (`orderblocks`).
 
-## 1. Test coverage (T1-T6), `pytest tests/smc`: 139 passed
+## 1. Test coverage (T1-T6), `pytest tests/smc`: 168 passed
 
-Pass status per file: core 16, dealing_range 15, displacement 9, equal_levels 10, fvg 14, registry 14, sessions 19, structure 12, suite 10, sweep 7, swings 13; all pass.
+Pass status per file: core 17, dealing_range 15, displacement 9, equal_levels 10, fvg 14, htf 8, orderblock 18, registry 15, sessions 19, structure 12, suite 10, sweep 8, swings 13; all pass.
 
 | Detector | T1 truncation | T2 HTF join | T3 DST | T4 known_at>=anchor_at | T5 append-only | T6 hand-checked fixtures |
 |---|---|---|---|---|---|---|
-| sessions | `test_sessions::test_contract_t1_t4_t5` | pending P1.C3 | `test_rollover_and_830_open_follow_ny_clock`, `test_killzone_boundaries_shift_with_dst`, `test_dst_gap_week_flag` | contract | contract | `test_hand_checked_bar_with_open_distance`, `test_asian_range_event`, news tests |
-| registry | `test_registry::test_contract_plain`, `test_contract_with_swing_list` | pending | `test_pdh_only_at_fx_day_close_across_dst` | contract | contract + `test_t5_levels_never_change` | `test_pdh_uses_only_completed_day_high`, `test_session_levels_and_running`, breach tests, `test_distance_features_hand_checked` |
-| swings | `test_swings::test_contract_t1_t4_t5` | pending | n/a | contract, `test_known_at_is_anchor_plus_n_bars_and_never_at_anchor` | contract | `test_hand_checked_pivots_and_lag`, tie tests, `test_features_hand_checked` |
-| displacement | `test_displacement::test_contract_t1_t4_t5` | pending | n/a | contract | contract | `test_bull_displacement_hand_checked`, `test_bear_displacement_and_threshold_edges` |
-| fvg | `test_fvg::test_contract_on_random_bars` | pending | n/a | contract, `test_bull_fixture_known_at_is_candle_3_not_middle` | contract, `test_folded_state_order_and_quiet_when_unchanged` | bull/bear fixtures, fill/invalidation tests |
-| structure | `test_structure::test_contract_t1_t4_t5` | pending | n/a | contract | contract | `test_uptrend_bos_then_choch_flip_and_bear_bos`, `test_wick_through_protected_low_that_closes_back_is_not_choch`, failed-CHoCH tests |
-| dealing_range | `test_dealing_range::test_contract_t1_t4_t5` | pending | n/a | contract | contract, `test_supersession_emits_ended_at_and_new_range` | `test_range_forms_once_high_and_low_confirmed`, `test_no_leakage_unconfirmed_extreme_does_not_move_range` |
-| equal_levels | `test_equal_levels::test_contract` | pending | n/a | contract | contract, `test_growth_is_a_state_update_and_event_never_changes` | `test_eqh_emitted_at_second_member_known_at`, tolerance/spacing tests |
-| sweep | `test_sweep::test_contract_swing_levels_and_defaults` | pending | n/a | contract | contract | `test_wick_sweep_...`, `test_failed_breakout_known_at_t_plus_j`, `test_failed_breakout_at_exactly_N_and_held_after_N` |
+| sessions | `test_sessions::test_contract_t1_t4_t5` | n/a (single TF) | `test_rollover_and_830_open_follow_ny_clock`, `test_killzone_boundaries_shift_with_dst`, `test_dst_gap_week_flag` | contract | contract | `test_hand_checked_bar_with_open_distance`, `test_asian_range_event`, news tests |
+| registry | `test_registry::test_contract_plain`, `test_contract_with_swing_list`, own-swings contract | n/a (single TF) | `test_pdh_only_at_fx_day_close_across_dst` | contract | contract + `test_t5_levels_never_change`, `test_own_swings_released_at_pivot_known_at_and_contract` | `test_pdh_uses_only_completed_day_high`, `test_session_levels_and_running`, breach tests, `test_distance_features_hand_checked` |
+| swings | `test_swings::test_contract_t1_t4_t5` | n/a (single TF) | n/a | contract, `test_known_at_is_anchor_plus_n_bars_and_never_at_anchor` | contract | `test_hand_checked_pivots_and_lag`, tie tests, `test_features_hand_checked` |
+| displacement | `test_displacement::test_contract_t1_t4_t5` | n/a (single TF) | n/a | contract | contract | `test_bull_displacement_hand_checked`, `test_bear_displacement_and_threshold_edges` |
+| fvg | `test_fvg::test_contract_on_random_bars` | n/a (single TF) | n/a | contract, `test_bull_fixture_known_at_is_candle_3_not_middle` | contract, `test_folded_state_order_and_quiet_when_unchanged` | bull/bear fixtures, fill/invalidation tests |
+| structure | `test_structure::test_contract_t1_t4_t5` | n/a (single TF) | n/a | contract | contract | `test_uptrend_bos_then_choch_flip_and_bear_bos`, `test_wick_through_protected_low_that_closes_back_is_not_choch`, failed-CHoCH tests |
+| dealing_range | `test_dealing_range::test_contract_t1_t4_t5` | n/a (single TF) | n/a | contract | contract, `test_supersession_emits_ended_at_and_new_range` | `test_range_forms_once_high_and_low_confirmed`, `test_no_leakage_unconfirmed_extreme_does_not_move_range` |
+| equal_levels | `test_equal_levels::test_contract` | n/a (single TF) | n/a | contract | contract, `test_growth_is_a_state_update_and_event_never_changes` | `test_eqh_emitted_at_second_member_known_at`, tolerance/spacing tests |
+| sweep | `test_sweep::test_contract_swing_levels_and_defaults`, `test_default_sweep_registry_owns_swings_and_breaches_swing_levels` | n/a (single TF) | n/a | contract | contract | `test_wick_sweep_...`, `test_failed_breakout_known_at_t_plus_j`, `test_failed_breakout_at_exactly_N_and_held_after_N` |
+| htf | `test_htf::test_contract_t1_t4_t5` | `test_htf::test_t2_forming_htf_bar_cannot_change_earlier_rows`, `test_htf_state_flips_at_completion_bar_never_before` | `test_aggregation_matches_bars_make_bars_across_dst` | contract | contract | `test_alignment_features_signs`, `test_missing_closing_ltf_bar_completes_at_next_bucket_first_bar` |
+| orderblocks | `test_orderblock::test_detector_contract` | n/a (single TF) | n/a | contract | contract, `test_state_folding_and_event_never_changes` | `test_ob_is_last_opposite_candle_in_window`, `test_choch_break_links_bear_ob_to_last_up_candle`, `test_mitigated_by_close_vs_invalidated_by_close` |
 | suite (all) | `test_suite::test_t1_truncation_catches_leaky_and_passes_causal` | n/a | n/a | `test_t4_over_all_events_and_catches_violation` | n/a | n/a |
 
 "contract" = `testing.assert_detector_contract` (T1 + T4 + T5 on synthetic random-walk bars).
 
 Gaps:
-- **T2: no test, pending P1.C3** (HTF detector not on main).
+- T2 is covered by `tests/smc/test_htf.py` (HTF is the only multi-timeframe detector).
 - **T1 "every TF"**: unit tests run M5 synthetic bars only; real-data spot-check below covers M5/M15/H1.
 - **T3** covered for sessions and registry only (the detectors that use the NY clock); not parametrised "every year".
 - **T7 oracle** (`smartmoneyconcepts`) not done.
@@ -34,13 +36,13 @@ Gaps:
 
 ## 2. Real-data runs (EUR_USD 2010-03-01..2010-03-15)
 
-| TF | bars | detectors runtime | T1 spot-check (K=3 random cuts per detector) | T4 events checked |
+| TF | bars | detectors runtime (11) | T1 spot-check (K=3 random cuts per detector) | T4 events checked |
 |---|---|---|---|---|
-| M5 | 2968 | 0.9 s | all 9 detectors pass, 2.3 s | 1904 |
-| M15 | 996 | 0.3 s | all pass, 1.1 s | 796 |
-| H1 | 252 | 0.1 s | all pass, 0.3 s | 359 |
+| M5 | 2968 | 2.6 s | all 11 pass, 8.0 s | 3574 |
+| M15 | 996 | 0.7 s | all 11 pass, 3.4 s | 1361 |
+| H1 | 252 | 0.2 s | all 11 pass, 1.1 s | 520 |
 
-Full CLI wall time (incl. charts, parquet): M5 8 s, M15 6 s, H1 5 s.
+Slowest T1 spot-check: orderblocks 2.3 s, registry 1.4 s, sweep 1.2 s (M5).
 
 Base rates per bar-day (M5; tables `base_rates_<TF>.csv`, `nan_rates_M5.csv`; the full per-run `summary.json` sits next to the charts (section 3)):
 
@@ -54,24 +56,27 @@ Base rates per bar-day (M5; tables `base_rates_<TF>.csv`, `nan_rates_M5.csv`; th
 | structure CHoCH int / ext | 6.1 / 1.8 | 10 / 4 | |
 | dealing_range (ext) | 11.3 | 16 | |
 | equal_levels (int) | 4.8 | 7 | |
+| registry swing levels int / ext (new: registry owns its swings) | 48.8 / 11.4 | 61 / 16 | one per swing pivot |
+| htf BOS int / ext, CHoCH int | 1.6 / 0.3, 0.6 | 6, 3, 3 | H1/H4 structure joined to M5 |
+| orderblocks (int) | 21.8 | 31 | |
 | registry levels (asia/london/nyam/pd/pw/round/placebo) | 1.7/1.7/1.7/2.2/0.3/0.8/2.2 | | pw 0.3 = 1 per week |
-| sweep_breach total | 12.8 | | eq 4.7, asia 1.6, pd 1.5, london 1.3, nyam 1.2, placebo 1.8, round 0.6, pw 0.2 |
+| sweep_breach total | 67.6 | | swing 54.8, eq 4.7, asia 1.6, pd 1.5, london 1.3, nyam 1.2, placebo 1.8, round 0.6, pw 0.2 |
 | sessions asian_range | 0.8 | 1 | one per weekday |
 
-Sweep resolution mix per day (M5, delayed class from state updates): wick_sweep 4.6, held_breakout 4.5, failed_breakout 3.8 (by group in `summary.json` `sweep_per_day`). The placebo group (control levels) sweeps at 1.8/day with a similar class mix to real groups, so class mix alone does not separate real levels from placebo.
+Swing-group sweeps are now present: 54.8 per day (wick 19.3, held_breakout 19.2, failed_breakout 16.1, unresolved 0.2) against about 60 swing levels per day, i.e. almost every swing level is breached soon after it is released. Other groups: wick_sweep and failed/held mix as before (eq 4.7, placebo 1.8, asia 1.6, pd 1.5, london 1.3, nyam 1.2, round 0.6, pw 0.2); per-group classes in `summary.json` `sweep_per_day`.
 
-NaN/null rates (M5): 50 of 159 feature columns exceed 5% (`nan_rates_M5.csv`, columns with any NaN). Dominated by registry columns that are structurally empty in a 2-week window: `reg_pm_*` and `reg_swing_*` 100% (no month boundary in window; the default registry factory has no swing feed), `reg_pw_*` 90-97%, session running high/low 84-88%. Other: `eq_bsl_*` 51%, `eq_ssl_*` 12%, `sess_dist_0830_*` 43%, `sess_min_since_window_start` 40%, `struct_ext_dist_protected_atr` 20%. swings, displacement, fvg, dealing_range, sweep feature columns are below 5%.
+NaN/null rates (M5): 67 of 198 feature columns exceed 5% (`nan_rates_M5.csv`, columns with any NaN). `reg_swing_*` are now 1.8 to 2.0% (were 100%). Still dominated by registry columns that are structurally empty in a 2-week window: `reg_pm_*` 100% (no month boundary), `reg_pw_*` 90-97%, session running high/low 84-88%. Other: `eq_bsl_*` 51%, `eq_ssl_*` 12%, `sess_dist_0830_*` 43%, `struct_ext_dist_protected_atr` 20%. HTF: `htf_H4_ext_*` 93%, `htf_H1_ext_*` 88%, `htf_H4_int_*` 49% (not enough completed HTF swings in 2 weeks). Order blocks: `ob_int_*` 9 to 10% (no active block yet at the start).
 
-Feature-name collisions: `MarketStructure` embeds a `Displacement` and re-emits `disp, disp_dir, disp_score, disp_move, spread_flag` with identical values; `run_suite` allows a repeated name only if values are identical (tested) and raises otherwise.
+Feature-name collisions (deliberate, `structure.py` is left as is): `MarketStructure` embeds a `Displacement` and re-emits `disp, disp_dir, disp_score, disp_move, spread_flag` with identical values; `run_suite` allows a repeated name only if values are identical (tested) and raises otherwise.
 
 ## 3. Where the charts are, and how to regenerate
 
 Charts are generated, not in git (data/ is gitignored):
-`/Users/arnavpalawat/code/personal/tcn-alpha/data/derived/detectors/EUR_USD_<TF>_20100301_20100315/charts/*.html` (TF = M5, M15, H1; 11 files each, one per detector family and event type: swing_high/low, displacement, fvg, bos, choch, dealing_range, liq_level (registry and equal_levels), sweep_breach, asian_range). The same directory holds `events.parquet`, `state_updates.parquet`, `features.parquet`, `summary.json`.
+`/Users/arnavpalawat/code/personal/tcn-alpha/data/derived/detectors/EUR_USD_<TF>_20100301_20100315/charts/*.html` (TF = M5, M15, H1; 14 files each, one per detector family and event type: swings swing_high / swing_low, displacement, fvg, structure bos / choch, dealing_range, registry liq_level, equal_levels liq_level (only if it has more types), sweep sweep_breach, sessions asian_range, htf bos / choch, orderblocks order_block; the `--charts` default of 12 is raised to 20 in this pack). The same directory holds `events.parquet`, `state_updates.parquet`, `features.parquet`, `summary.json`.
 
 Regenerate:
 
-    python -m tcn_alpha.smc.suite --instrument EUR_USD --tf M5 --start 2010-03-01 --end 2010-03-15 --charts 12 [--t1-cuts 3] [--out DIR]
+    python -m tcn_alpha.smc.suite --instrument EUR_USD --tf M5 --start 2010-03-01 --end 2010-03-15 --charts 20 [--t1-cuts 3] [--out DIR]
 
 Each chart is a 200-bar window centred on an event near the median of its type, preferring Tue-Thu and no weekend gap. Events are drawn at `known_at` (dotted connector back to `anchor_at`); zones/levels end at their state-update `ended_at`.
 
@@ -83,4 +88,6 @@ Each chart is a 200-bar window centred on an event near the median of its type, 
 - **Liquidity (registry, equal_levels):** PDH/PDL appear at FX-day close (22:00 UTC winter), session highs/lows at session end, round numbers at .00/.50, EQH/EQL members are within tolerance and at least s bars apart; breach marks use the ask (BSL) / bid (SSL) wick. Placebo levels should look arbitrary.
 - **Sweep:** breach marker at the bar whose ask-high/bid-low crossed the level; wick_sweep closes back inside on that bar, failed_breakout returns within N bars, held_breakout does not. Class is a delayed label (resolved bar), never visible at the breach bar.
 - **Sessions:** asian_range event appears at the end of the Asian window and equals its high/low; killzone/rollover timing follows the NY clock across DST (T3).
-- **Not covered here:** HTF alignment, order blocks.
+- **HTF alignment:** H1/H4 BOS/CHoCH markers appear on the LTF chart only at the HTF bar's close (never mid-bar); the LTF features must not move when a forming HTF bar changes (T2).
+- **Order blocks:** each block is the last opposite-colour candle before the displacement/break that created it, drawn from its known_at; mitigation/invalidation ends the zone on a close through it; touch uses the executable side (bid for bull, ask for bear).
+- **Swing levels (registry/sweep):** swing liquidity levels (about 60/day on M5) appear on the swing's confirmation bar; check that swing-group sweeps (about 55/day) are not simply noise around a choppy range.
