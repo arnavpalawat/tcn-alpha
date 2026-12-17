@@ -8,7 +8,7 @@ import pytest
 
 from tcn_alpha.config import OandaSettings
 from tcn_alpha.live import feed
-from tcn_alpha.live.feed import Heartbeat, Price, PriceStream, parse_line
+from tcn_alpha.live.feed import FeedHealth, Heartbeat, Price, PriceStream, parse_line
 
 UTC = dt.timezone.utc
 TOKEN = "SECRET-TOKEN-123"
@@ -92,6 +92,82 @@ def test_backoff_capped_and_host_by_env():
 
 
 # ---- FeedHealth ----
+WED = dt.datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)  # in session
+SAT = dt.datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)  # off session
+
+
+def mk(inst="EUR_USD", t=WED, bid=1.07251, ask=1.07271, tradeable=True):
+    return Price(inst, t, bid, ask, tradeable)
+
+
+def profile(p99, t=WED):
+    # one row for the winter regime at t's UTC minute
+    return pl.DataFrame({"regime": ["winter"], "utc_minute": [t.hour * 60 + t.minute], "p99": [p99]},
+                        schema={"regime": pl.Utf8, "utc_minute": pl.Int32, "p99": pl.Float64})
+
+
+def after(t, s):
+    return t + dt.timedelta(seconds=s)
+
+
+def test_healthy_baseline():
+    h = FeedHealth(["EUR_USD"], {"EUR_USD": profile(3.0)})
+    h.on_message(mk(), WED)
+    assert h.status(after(WED, 5)) == feed.Health(True, ())
+
+
+def test_no_messages_is_gap():
+    assert FeedHealth(["EUR_USD"]).status(WED).reasons == ("stream_gap",)
+
+
+def test_stream_gap():
+    h = FeedHealth(["EUR_USD"])
+    h.on_message(mk(), WED)
+    assert h.status(after(WED, 20)).ok
+    st = h.status(after(WED, 21))
+    assert not st.ok and "stream_gap" in st.reasons
+
+
+def test_stale_price_in_session_with_heartbeats():
+    h = FeedHealth(["EUR_USD", "GBP_USD"])
+    h.on_message(mk(), WED)
+    h.on_message(mk("GBP_USD"), WED)
+    for s in range(5, 62, 5):
+        h.on_message(Heartbeat(after(WED, s)), after(WED, s))
+    h.on_message(mk("GBP_USD", after(WED, 60)), after(WED, 60))
+    st = h.status(after(WED, 61))
+    assert st.reasons == ("stale:EUR_USD",)
+
+
+def test_not_stale_off_session():
+    h = FeedHealth(["EUR_USD"])
+    h.on_message(mk(t=SAT), SAT)
+    h.on_message(Heartbeat(after(SAT, 100)), after(SAT, 100))
+    assert h.status(after(SAT, 101)).ok
+
+
+def test_wide_spread_against_profile():
+    h = FeedHealth(["EUR_USD"], {"EUR_USD": profile(3.1)})
+    h.on_message(mk(bid=1.0700, ask=1.07062), WED)  # 6.2 pips
+    st = h.status(after(WED, 1))
+    assert st.reasons == ("spread:EUR_USD 6.2>3.1pips",)
+    h.on_message(mk(bid=1.0700, ask=1.07030), after(WED, 2))  # 3.0 pips
+    assert h.status(after(WED, 3)).ok
+
+
+def test_no_profile_row_not_flagged():
+    h = FeedHealth(["EUR_USD"], {"EUR_USD": profile(1.0).with_columns(pl.lit("summer").alias("regime"))})
+    h.on_message(mk(bid=1.0700, ask=1.0720), WED)
+    assert h.status(after(WED, 1)).ok
+
+
+def test_not_tradeable_flagged_and_not_stale():
+    h = FeedHealth(["EUR_USD"])
+    h.on_message(mk(tradeable=False), WED)
+    h.on_message(Heartbeat(after(WED, 70)), after(WED, 70))
+    assert h.status(after(WED, 71)).reasons == ("not_tradeable:EUR_USD",)
+
+
 @pytest.mark.parametrize("err, fatal", [
     (urllib.error.HTTPError("u", 401, "Unauthorized", {}, None), True),
     (urllib.error.HTTPError("u", 403, "Forbidden", {}, None), True),

@@ -175,3 +175,74 @@ class PriceStream:
                 return
             self._sleep(min(MAX_BACKOFF_S, 2.0 ** failures))
             failures += 1
+
+
+@dataclass(frozen=True)
+class Health:
+    ok: bool
+    reasons: tuple[str, ...] = ()
+
+
+def _utc(t: dt.datetime) -> dt.datetime:
+    return t.astimezone(dt.timezone.utc)
+
+
+def _ts_series(t: dt.datetime) -> pl.Series:
+    return pl.Series("ts", [_utc(t)], dtype=pl.Datetime("us", "UTC"))
+
+
+class FeedHealth:
+    """Pure state machine: feed `on_message(msg, now)`, read `status(now)`. See module docstring."""
+
+    def __init__(self, instruments: Iterable[str], profiles: Mapping[str, pl.DataFrame] | None = None, *,
+                 gap_s: float = 20.0, stale_s: float = 60.0):
+        self.instruments = list(instruments)
+        self.profiles = dict(profiles or {})
+        self.gap_s = gap_s
+        self.stale_s = stale_s
+        self._first_seen: dt.datetime | None = None
+        self._last_msg: dt.datetime | None = None
+        self._last_price: dict[str, tuple[Price, dt.datetime]] = {}  # instrument -> (price, arrival)
+
+    def on_message(self, msg: Price | Heartbeat | None, now: dt.datetime) -> None:
+        if msg is None:
+            return
+        if self._first_seen is None:
+            self._first_seen = now
+        self._last_msg = now
+        if isinstance(msg, Price):
+            self._last_price[msg.instrument] = (msg, now)
+
+    def _in_session(self, now: dt.datetime) -> bool:
+        return not _ts_series(now).to_frame().select(bars.off_session_expr())[0, 0]
+
+    def _wide_spread(self, p: Price) -> str | None:
+        prof = self.profiles.get(p.instrument)
+        if prof is None:
+            return None
+        p99 = spreads.spread_at(_ts_series(p.ts), prof, "p99")[0]
+        pips = p.spread / qa.pip_size(p.instrument)
+        if p99 is not None and pips > p99:
+            return f"spread:{p.instrument} {pips:.1f}>{p99:.1f}pips"
+        return None
+
+    def status(self, now: dt.datetime) -> Health:
+        reasons: list[str] = []
+        if self._last_msg is None or (now - self._last_msg).total_seconds() > self.gap_s:
+            reasons.append("stream_gap")
+        in_session = self._in_session(now)
+        for inst in self.instruments:
+            seen = self._last_price.get(inst)
+            if seen is None:
+                # never priced: stale once the stream has been up stale_s, if in session
+                if in_session and self._first_seen is not None and (now - self._first_seen).total_seconds() > self.stale_s:
+                    reasons.append(f"stale:{inst}")
+                continue
+            price, arrived = seen
+            if not price.tradeable:
+                reasons.append(f"not_tradeable:{inst}")
+            elif in_session and (now - arrived).total_seconds() > self.stale_s:
+                reasons.append(f"stale:{inst}")
+            if (r := self._wide_spread(price)) and (now - arrived).total_seconds() <= self.stale_s:
+                reasons.append(r)
+        return Health(ok=not reasons, reasons=tuple(reasons))
