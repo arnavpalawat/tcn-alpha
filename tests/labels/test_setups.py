@@ -140,3 +140,65 @@ def test_generate_setups_returns_the_frame_and_funnel_counts(long_res):
     assert generate_setups(b, "M5", SetupParams(**FAST), suite=suite(b)).equals(long_res.candidates)
     assert long_res.funnel["s1"] == 1 and long_res.funnel["s2"] == 1 and long_res.funnel["s3"] == 1
     assert long_res.funnel["candidates"] == 1 and long_res.funnel["s1:round"] == 1
+
+# ----------------------------------------------------------------------------- must NOT produce a candidate
+def test_sweep_without_choch():
+    res = run(long_path(rally=(2.5, 3, 3.5))[:50] + seg([3, 2.5, 3, 4, 3, 4, 3, 2, 3], 3.5))
+    assert res.candidates.height == 0 and res.funnel["s1"] == 1 and res.funnel["s2"] == 0
+
+
+def test_choch_outside_w1(long_res):
+    res = run(long_path(), W1=2)  # CHoCH is 3 bars after the sweep
+    assert res.candidates.height == 0 and res.funnel["s2_without_s1"] >= 1
+    assert run(long_path(), W1=3).candidates.height == 1  # boundary: exactly W1 bars is still in
+
+
+def test_no_return_within_w2():
+    res = run(long_path(), W2=6)  # S3 at idx 50, the touch is 7 bars later (idx 57)
+    assert res.candidates.height == 0 and res.funnel["s4_expired"] == 1
+    assert run(long_path(), W2=7).candidates.height == 1  # boundary
+
+
+def test_no_return_at_all():
+    res = run(long_path()[:50] + seg([22, 23, 24, 25, 26, 27, 28, 29], 21))
+    assert res.candidates.height == 0
+
+
+def test_return_outside_killzone():
+    late = dt.datetime(2024, 1, 2, 18, 0, tzinfo=UTC)  # S4 lands at 22:35 UTC = 17:35 NY, no killzone
+    res = run(long_path(), start=late)
+    assert res.candidates.height == 0 and res.funnel["s4_touch_gated:killzone"] >= 1
+    assert run(long_path(), start=late, killzones=("london", "ny_am", "london_close", "ny_pm", "asia")).candidates.height == 0
+    assert run(long_path(), killzones=("ny_am",)).candidates.height == 0  # London entry, NY-AM-only config
+
+
+def test_return_inside_news_blackout():
+    ev = pl.DataFrame({"ts": [dt.datetime(2024, 1, 2, 10, 0, tzinfo=UTC)], "event": ["NFP"], "scheduled": [True]},
+                      schema={"ts": pl.Datetime("us", "UTC"), "event": pl.String, "scheduled": pl.Boolean})
+    blocked = run(long_path(), news=ev)  # default tier blocks 15 min before: the 09:45 touch is 15 min before 10:00
+    assert blocked.candidates.height == 0 and blocked.funnel["s4_touch_gated:news_blackout"] >= 1
+    assert run(long_path(), news=ev, block_news=False).candidates.height == 1
+    assert run(long_path(), news=ev.with_columns(ts=pl.lit(dt.datetime(2024, 1, 2, 14, 0, tzinfo=UTC)))).candidates.height == 1
+
+
+def test_tp_with_no_unswept_opposing_level():
+    res = run(long_path(), tp_groups=("pd",))  # no previous-day level exists in a 1-day stream
+    assert res.candidates.height == 0 and res.drops == {"tp_no_level": 1}
+    swept = long_path()[:50] + seg([40, 53, 52, 30, 12, 3, 1], 21)  # takes out the round 1.1050 before the return
+    r2 = run(swept)
+    assert r2.candidates.height == 1 and r2.candidates["tp"][0] == pytest.approx(1.1100)  # nearest UNSWEPT, skips 1.1050
+    assert run(swept, tp_groups=("round",), min_rr=1000.0).drops == {"rr_below_min": 1}
+    assert set(r2.drops) <= set(DROP_REASONS)
+
+
+def test_sl_wrong_side_and_min_rr_are_dropped_and_counted():
+    res = run(long_path(), min_rr=50.0)
+    assert res.candidates.height == 0 and res.drops == {"rr_below_min": 1}
+    res = run(long_path(), sl_mode="zone", sl_buffer_pips=-30.0)  # absurd buffer pushes the stop above entry
+    assert res.candidates.height == 0 and res.drops == {"sl_wrong_side": 1}
+
+
+def test_htf_misaligned_blocks_s1():
+    res = run(long_path(), htf=-1)
+    assert res.candidates.height == 0 and res.funnel["s1_rejected:htf"] == 1
+    assert run(long_path(), htf=0).candidates.height == 0
