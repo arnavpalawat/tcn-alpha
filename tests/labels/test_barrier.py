@@ -1,0 +1,229 @@
+"""P2.4 triple-barrier labels: synthetic M5 bars and S5 candles only (no real data)."""
+
+import datetime as dt
+
+import polars as pl
+import pytest
+
+from tcn_alpha.data import splits
+from tcn_alpha.labels.barrier import label_candidates
+from tcn_alpha.validation.cv import average_uniqueness, walk_forward_folds
+
+UTC = dt.timezone.utc
+T0 = dt.datetime(2020, 1, 6, 0, 0, tzinfo=UTC)
+M5 = dt.timedelta(minutes=5)
+S5D = dt.timedelta(seconds=5)
+PRICE = [f"{s}_{k}" for s in ("bid", "ask") for k in "ohlc"]
+FLAT = (1.1000, 1.1000, 1.1000, 1.1000)
+
+
+def _px(o, h, l, c, spread):
+    half = spread / 2
+    return {f"{s}_{k}": v + sign * half for s, sign in (("bid", -1), ("ask", 1)) for k, v in zip("ohlc", (o, h, l, c))}
+
+
+def make_bars(mids, spread=0.0, start=T0):
+    """mids: list of (o, h, l, c) mid tuples; bar i spans [start + i*5m, start + (i+1)*5m)."""
+    rows = [
+        {"ts_open": start + i * M5, "ts_close": start + (i + 1) * M5, **_px(*m, spread)} for i, m in enumerate(mids)
+    ]
+    return pl.DataFrame(rows).with_columns(pl.col("ts_open", "ts_close").dt.cast_time_unit("us").dt.replace_time_zone("UTC"))
+
+
+def make_s5(bar_index, mids, spread=0.0, start=T0):
+    """12 S5 candles per M5 bar; `mids` maps candle number -> (o,h,l,c); others are flat."""
+    rows = [
+        {"ts": start + bar_index * M5 + k * S5D, **_px(*mids.get(k, FLAT), spread)} for k in range(60)
+    ]
+    return pl.DataFrame(rows).with_columns(pl.col("ts").dt.cast_time_unit("us").dt.replace_time_zone("UTC"))
+
+
+def cand(known_bar=0, direction=1, sl=1.0990, tp=1.1020, ref=1.1000, cid="c", extra=None):
+    """Decision bar `known_bar` closes at known_at; the candidate enters on the next bar."""
+    return {
+        "candidate_id": cid, "known_at": T0 + (known_bar + 1) * M5, "tf": "M5", "direction": direction,
+        "entry_ref": ref, "sl": sl, "tp": tp, "tag": "kept", **(extra or {}),
+    }
+
+
+def run(cands, bars, s5=None, **kw):
+    kw.setdefault("horizon", 5)
+    cands = cands if isinstance(cands, list) else [cands]
+    return label_candidates(pl.DataFrame(cands).with_columns(pl.col("known_at").dt.cast_time_unit("us")),
+                            bars, s5, **kw)
+
+
+def one(df):
+    assert df.height == 1
+    return df.row(0, named=True)
+
+
+def test_tp_first():
+    r = one(run(cand(), make_bars([FLAT, (1.1000, 1.1025, 1.0995, 1.1020), FLAT])))
+    assert (r["label"], r["exit_reason"], r["tie_rule"], r["bars_held"]) == (1, "tp", "none", 1)
+    assert r["ret_R"] == pytest.approx(2.0) and r["ret_pips"] == pytest.approx(20.0)
+    assert r["mfe_R"] == pytest.approx(2.0) and r["mae_R"] == pytest.approx(0.0)
+    assert r["censored"] is False and r["tag"] == "kept"
+
+
+def test_sl_first():
+    r = one(run(cand(), make_bars([FLAT, (1.1000, 1.1010, 1.0985, 1.1000), FLAT])))
+    assert (r["label"], r["exit_reason"]) == (-1, "sl")
+    assert r["ret_R"] == pytest.approx(-1.0) and r["ret_pips"] == pytest.approx(-10.0)
+    assert r["mae_R"] == pytest.approx(1.0)
+
+
+def test_time_barrier():
+    mids = [FLAT, (1.1000, 1.1005, 1.0996, 1.1002), (1.1002, 1.1008, 1.1000, 1.1004), (1.1004, 1.1006, 1.1001, 1.1005), FLAT]
+    r = one(run(cand(), make_bars(mids), horizon=3))
+    assert (r["label"], r["exit_reason"], r["bars_held"], r["censored"]) == (0, "time", 3, False)
+    assert r["ret_R"] == pytest.approx(0.5)  # exit at close of 3rd held bar, 1.1005
+    assert r["mfe_R"] == pytest.approx(0.8) and r["mae_R"] == pytest.approx(0.4)
+
+
+def test_wallclock_barrier_is_sooner_than_horizon():
+    r = one(run(cand(), make_bars([FLAT] * 8), horizon=6, max_wallclock=dt.timedelta(minutes=10)))
+    assert (r["exit_reason"], r["bars_held"]) == ("time", 2)
+
+
+def test_bid_ask_sides_long_and_short():
+    spread = 0.0002
+    # Long: E = ask open 1.1001 -> SL 1.1000 / TP 1.1021, both tested on BID.
+    up = (1.1000, 1.10205, 1.1005, 1.1010)  # ask_h=1.10215 would hit TP, bid_h=1.10195 does not
+    r = one(run(cand(), make_bars([FLAT, up], spread), horizon=1))
+    assert r["entry_price"] == pytest.approx(1.1001) and r["exit_reason"] == "time"
+    r = one(run(cand(), make_bars([FLAT, (1.1000, 1.1022, 1.1005, 1.1010)], spread), horizon=1))
+    assert r["exit_reason"] == "tp"
+    # Short: E = bid open 1.0999 -> SL 1.1009 / TP 1.0979, both tested on ASK.
+    s = dict(direction=-1, sl=1.1010, tp=1.0980)
+    dn = (1.1000, 1.1002, 1.09795, 1.0990)  # bid_l=1.09785 would hit TP, ask_l=1.09805 does not
+    r = one(run(cand(**s), make_bars([FLAT, dn], spread), horizon=1))
+    assert r["entry_price"] == pytest.approx(1.0999) and r["exit_reason"] == "time"
+    r = one(run(cand(**s), make_bars([FLAT, (1.1000, 1.1002, 1.09775, 1.0990)], spread), horizon=1))
+    assert r["exit_reason"] == "tp" and r["ret_R"] == pytest.approx(2.0)
+    # a long whose mid never moves loses the spread by the time barrier
+    r = one(run(cand(), make_bars([FLAT, FLAT], spread), horizon=1))
+    assert r["ret_pips"] == pytest.approx(-2.0)
+
+
+def test_entry_is_next_bar_never_known_at():
+    bars = make_bars([(1.2000, 1.2000, 1.2000, 1.2000), (1.1000, 1.1005, 1.0995, 1.1000), FLAT])
+    c = cand()
+    r = one(run(c, bars, horizon=2))
+    assert r["entry_price"] == pytest.approx(1.1000)  # not the decision bar's 1.2000
+    assert r["entry_ts"] == T0 + M5 and r["t0"] > c["known_at"] and r["t0"] == T0 + 2 * M5
+
+
+def test_same_bar_tie_resolved_by_s5_order():
+    tie_bar = (1.1000, 1.1025, 1.0985, 1.1000)
+    bars = make_bars([FLAT, tie_bar, FLAT])
+    tp_early = make_s5(1, {3: (1.1000, 1.1022, 1.1000, 1.1022), 6: (1.1022, 1.1022, 1.0985, 1.0990)})
+    r = one(run(cand(), bars, tp_early))
+    assert (r["label"], r["tie_rule"]) == (1, "s5")
+    sl_early = make_s5(1, {3: (1.1000, 1.1000, 1.0985, 1.0990), 6: (1.0990, 1.1025, 1.0990, 1.1025)})
+    r = one(run(cand(), bars, sl_early))
+    assert (r["label"], r["tie_rule"], r["ret_R"]) == (-1, "s5", pytest.approx(-1.0))
+
+
+def test_same_s5_candle_is_stop_first():
+    bars = make_bars([FLAT, (1.1000, 1.1025, 1.0985, 1.1000), FLAT])
+    r = one(run(cand(), bars, make_s5(1, {4: (1.1000, 1.1025, 1.0985, 1.1000)})))
+    assert (r["label"], r["tie_rule"]) == (-1, "s5_same_candle_stop_first")
+
+
+def test_missing_s5_is_stop_first():
+    bars = make_bars([FLAT, (1.1000, 1.1025, 1.0985, 1.1000), FLAT])
+    for s5 in (None, make_s5(7, {})):  # no S5 at all / S5 elsewhere in time
+        r = one(run(cand(), bars, s5))
+        assert (r["label"], r["tie_rule"]) == (-1, "no_s5_stop_first")
+
+
+def test_gap_through_stop_exits_at_open():
+    r = one(run(cand(), make_bars([FLAT, FLAT, (1.0970, 1.0975, 1.0965, 1.0970)])))
+    assert (r["label"], r["exit_reason"], r["bars_held"]) == (-1, "sl", 2)
+    assert r["exit_price"] == pytest.approx(1.0970) and r["ret_R"] == pytest.approx(-3.0)
+
+
+def test_gap_through_stop_short_and_tp_gap_price_improvement():
+    r = one(run(cand(direction=-1, sl=1.1010, tp=1.0980), make_bars([FLAT, FLAT, (1.1030, 1.1035, 1.1028, 1.1030)])))
+    assert r["exit_price"] == pytest.approx(1.1030) and r["ret_R"] == pytest.approx(-3.0)
+    r = one(run(cand(), make_bars([FLAT, FLAT, (1.1030, 1.1035, 1.1028, 1.1030)])))
+    assert (r["exit_reason"], r["ret_R"]) == ("tp", pytest.approx(3.0))
+
+
+def test_censored_when_data_ends():
+    r = one(run(cand(), make_bars([FLAT] * 4), horizon=10))
+    assert r["censored"] is True and r["exit_reason"] == "censored_data_end" and r["label"] == 0
+    assert r["ret_R"] is None and r["bars_held"] == 3 and r["t1"] == T0 + 4 * M5
+    # no entry bar at all: still returned, flagged, never dropped
+    out = run(cand(known_bar=3), make_bars([FLAT] * 4))
+    assert out.height == 1 and one(out)["censored"] and one(out)["t0"] is None
+
+
+def _split():
+    return splits.SplitConfig(
+        dev_start=dt.datetime(2019, 1, 1, tzinfo=UTC), dev_end=dt.datetime(2020, 1, 3, tzinfo=UTC),
+        val_start=dt.datetime(2020, 1, 3, tzinfo=UTC), val_end=T0 + 4 * M5, sealed_start=T0 + 4 * M5,
+    )
+
+
+def test_censored_when_next_bar_is_sealed(tmp_path):
+    sp, bars = _split(), make_bars([FLAT] * 8)  # bars 0..2 close before sealed_start (T0+20m)
+    r = one(run(cand(), bars, horizon=6, split=sp))
+    assert (r["censored"], r["exit_reason"]) == (True, "censored_sealed")
+    assert r["t1"] < sp.sealed_start
+    r = one(run(cand(known_bar=2), bars, horizon=2, split=sp))  # entry bar itself would be sealed
+    assert r["censored"] and r["exit_reason"] == "censored_sealed" and r["t0"] is None
+    tok = splits.unseal("test", sp, ledger=tmp_path / "ledger.jsonl")
+    r = one(run(cand(), bars, horizon=6, split=sp, token=tok))
+    assert r["censored"] is False and r["exit_reason"] == "time" and r["t1"] >= sp.sealed_start
+
+
+def test_costs_reduce_ret_r():
+    class Costs:
+        def slippage(self, ts, side, kind):
+            return 0.0001
+
+        def commission(self, units):
+            return 1.0
+
+    bars = make_bars([FLAT, (1.1000, 1.1030, 1.0995, 1.1020), FLAT])
+    base = one(run(cand(), bars))
+    paid = one(run(cand(), bars, costs=Costs()))
+    assert paid["ret_R"] < base["ret_R"] and paid["ret_pips"] < base["ret_pips"]
+    # barriers are re-based on the filled entry, so entry slippage shifts them (it does not shrink a TP win):
+    # 20 pips - 1 pip exit slip - 2 x 1.0/100000 commission (0.2 pip)
+    assert paid["ret_pips"] == pytest.approx(20.0 - 1.0 - 0.2)
+    flat = make_bars([FLAT, FLAT])  # a time exit does pay the entry slip as well
+    assert one(run(cand(), flat, costs=Costs(), horizon=1))["ret_pips"] == pytest.approx(-1.0 - 1.0 - 0.2)
+    assert paid["entry_price"] == pytest.approx(1.1001)
+
+
+def test_t0_t1_feed_cv_and_uniqueness():
+    bars = make_bars([FLAT] * 30)
+    cands = [cand(known_bar=k, cid=f"c{k}") for k in range(0, 20, 2)]
+    out = run(cands, bars, horizon=4)
+    assert out.filter(pl.col("t0") <= pl.col("known_at")).is_empty() and (out["t1"] >= out["t0"]).all()
+    grid = bars["ts_close"].to_list()
+    u = average_uniqueness(out["t0"].to_list(), out["t1"].to_list(), grid)
+    assert len(u) == len(cands) and all(0 < x <= 1 for x in u)
+    folds = list(walk_forward_folds(out, test_span=dt.timedelta(minutes=20), purpose="development"))
+    assert folds
+
+
+def test_deterministic_and_passthrough_order():
+    bars = make_bars([FLAT, (1.1000, 1.1025, 1.0985, 1.1000), FLAT, FLAT])
+    cands = [cand(cid="b", extra={"x": 2}), cand(cid="a", extra={"x": 1})]
+    s5 = make_s5(1, {3: (1.1000, 1.1022, 1.1000, 1.1022)})
+    a, b = run(cands, bars, s5), run(cands, bars, s5)
+    assert a.equals(b) and a["candidate_id"].to_list() == ["b", "a"] and a["x"].to_list() == [2, 1]
+
+
+def test_bad_inputs_raise():
+    bars = make_bars([FLAT] * 3)
+    with pytest.raises(ValueError):
+        run(cand(sl=1.1010), bars)  # long with SL above entry
+    with pytest.raises(ValueError):
+        run(cand(), bars, horizon=0)
+    with pytest.raises(ValueError):
+        run(cand(extra={"label": 1}), bars)  # clashing output column
