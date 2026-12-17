@@ -59,15 +59,15 @@ OANDA 5-second bid/ask candles (EURUSD 2010→)
 
 ## Status
 
-_Last updated: 2026-12-17 · `main` @ ca0f2ee (after the tcn-alpha rename)_
+_Last updated: 2026-12-17 · `main` @ 3ec41b6_
 
 | Phase | State |
 |---|---|
-| 0 · Data | Scaffold, bar builder, news schedule, splits + open-once holdout guard **done**. Full OANDA S5 download/decode/QA in progress. Spread profile (P0.6) and cross-source check (P0.5, needs manual Dukascopy samples) waiting on QA. |
-| 3 · Validation harness | Trial log, purged walk-forward CV (now O(n log n)), DSR/PBO/SPA, synthetic verification **done**. **Gate 3 approved.** |
-| 1 · Detectors | Framework + T1/T4/T5 harness, chart viewer, time/session features, level registry, swings, displacement, FVG, dealing range, structure BOS/CHoCH (d-aa6e), equal highs/lows + sweep vs breakout **done**. Next: order blocks (P1.E1), HTF alignment (P1.C3), then Gate 1. |
-| 2 · Setups, labels, raw edge | Not started (needs Gate 0 / Gate 1). |
-| 4 · Models | Not started (needs Gate 2). Modal runner (P4.6) is ready to build. |
+| 0 · Data | Scaffold, in-session-only bar builder (D5), news schedule incl. all FOMC 2010–15 times, splits + open-once holdout guard, minute-of-day spread profile, FXCM/Dukascopy cross-check code **done**. Full 2010→now download + rebuild + QA report finishing. **Gate 0 next (user).** |
+| 3 · Validation harness | Trial log, purged walk-forward CV (O(n log n)), DSR/PBO/SPA, synthetic verification **done**. **Gate 3 approved.** |
+| 1 · Detectors | **All 13 work packages done**: framework (T1/T4/T5), chart viewer, sessions, level registry (owns its swing levels), swings, displacement, FVG, structure BOS/CHoCH, dealing range, EQH/EQL + sweeps, HTF alignment (T2), order blocks. Detector suite + evidence report in `reports/detectors/`. **Gate 1 next (user chart sign-off)** after the evidence rerun on rebuilt bars. |
+| 2 · Setups, labels, raw edge | Not started (needs Gate 0 / Gate 1). Note: swing sweeps dominate sweep counts; split by group. |
+| 4 · Models | Not started (needs Gate 2). Modal runner (P4.6) in progress. |
 | 5–7 · Holdout, practice, live | Not started. |
 
 Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain read Decisions`.
