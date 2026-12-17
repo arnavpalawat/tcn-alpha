@@ -7,6 +7,7 @@ import pytest
 
 from tcn_alpha.smc.core import run_detector
 from tcn_alpha.smc.displacement import Displacement
+from tcn_alpha.smc.fvg import FVG
 from tcn_alpha.smc.orderblock import OrderBlocks
 from tcn_alpha.smc.testing import assert_detector_contract, fold_state, make_bars, random_bars
 
@@ -38,9 +39,13 @@ def ups(r, eid):
     return [u for s in r.steps for u in s.state_updates if u.event_id == eid]
 
 
-# swing high pivot at idx 2 (confirmed at 4); bars 3,4,6 down-close, 5 up; break (close > 1.10305) at idx 7
-BASE = [cd(1.1000, 1.1005), cd(1.1005, 1.1010), cd(1.1010, 1.1030), cd(1.1030, 1.1020), cd(1.1020, 1.1015),
-        cd(1.1015, 1.1022), cd(1.1022, 1.1018), cd(1.1018, 1.1040)]
+# swing high pivot at idx 2 (confirmed at 4); bars 3,4,6 down-close, 5 up; break (close > 1.10305) at idx 7.
+# The break bar opens ABOVE the zone (bid_l 1.10235 > top 1.10225), so the OB is born untouched; FVG-wise its gap to
+# bar 5 (3e-4) is below the spread filter (4e-4), so no gap is left either.
+_PRE = [cd(1.1000, 1.1005), cd(1.1005, 1.1010), cd(1.1010, 1.1030), cd(1.1030, 1.1020), cd(1.1020, 1.1015),
+        cd(1.1015, 1.1022), cd(1.1022, 1.1018)]
+BASE = _PRE + [cd(1.1026, 1.1040)]
+BASE_NOGAP = _PRE + [cd(1.1018, 1.1040)]  # break bar opens inside the zone: it touches the OB itself
 TOP, BOT = 1.1022 + W, 1.1018 - W  # OB candle idx 6 range
 
 
@@ -183,6 +188,72 @@ def test_state_folding_and_event_never_changes():
     assert dict(e.state)["ended_at"] is None  # the emitted event object is untouched
 
 
+def test_exact_far_edge_close_is_not_invalidation_bull_and_bear():
+    # close == bottom (bull) / == top (bear): inside the zone -> mitigated, NOT invalidated (strict beyond-edge rule)
+    r, e, ts = after((1.1030, 1.1031, 1.1016, BOT))
+    s = final_state(r, e)
+    assert s["mitigated_close_at"] == ts[8] and s["invalidated_at"] is None and s["ended_at"] is None
+    r, e, ts = after((1.1030, 1.1031, 1.1016, math.nextafter(BOT, -math.inf)))
+    assert final_state(r, e)["invalidated_at"] == ts[8]
+    # bear: the mirror of a bull row with close BOT lands exactly on the bear zone's top (MID - BOT)
+    r, e, ts = after((1.1030, 1.1031, 1.1016, BOT), side=-1)
+    assert e.top == MID - BOT
+    s = final_state(r, e)
+    assert s["mitigated_close_at"] == ts[8] and s["invalidated_at"] is None
+    r, e, ts = after((1.1030, 1.1031, 1.1016, math.nextafter(BOT, -math.inf)), side=-1)
+    assert final_state(r, e)["invalidated_at"] == ts[8]
+
+
+def test_born_state_break_bar_itself_touches():
+    # no-gap break bar opens inside the zone: its wick touches on the BREAK bar (ts[7] == known_at). Causal: <= known_at.
+    r = make(BASE_NOGAP)
+    (e,) = obs(r)
+    ts = make_bars(BASE_NOGAP)["ts_close"].to_list()
+    assert dict(e.state) == {"touched_at": ts[7], "mitigated_close_at": None, "invalidated_at": None, "ended_at": None}
+    assert e.state["touched_at"] == e.known_at and ups(r, e.event_id) == []
+    # touched at birth => no duplicate touched_at update later; the features see it as touched and active
+    assert r.features["ob_int_n_bull"].to_list()[7] == 1 and r.features["ob_int_bull_touched"].to_list()[7] == 1
+    (m,) = obs(make(BASE_NOGAP, -1))
+    assert m.state["touched_at"] == ts[7]
+    r, e, ts = after((1.1030, 1.1031, 1.10235, 1.1025))  # gapped break, touched on the later bar only
+    assert e.state["touched_at"] is None and final_state(r, e)["touched_at"] == ts[8]
+
+
+def test_born_state_mitigated_and_never_reemitted():
+    # break bar closes INSIDE ... impossible (must close above the swing), so mitigate on the bar between: bars 7,8
+    rows = _PRE + [cd(1.1017, 1.1020), cd(1.1020, 1.1045)]  # bar 7 up-close inside zone, bar 8 breaks
+    r = make(rows)
+    (e,) = obs(r)
+    ts = make_bars(rows)["ts_close"].to_list()
+    assert e.attrs["ob_idx"] == 6 and e.attrs["break_idx"] == 8
+    assert e.state["touched_at"] == ts[7] == e.state["mitigated_close_at"] and e.state["invalidated_at"] is None
+    assert ups(r, e.event_id) == []  # nothing to add: touch and mitigation already in the initial state
+
+
+def test_born_invalidated_ob_is_emitted_but_not_tracked():
+    # r1 "OB2": bar 7 is an up-close gapped BELOW the zone (close 1.1005 < bottom), bar 8 breaks the swing high
+    rows = _PRE + [cd(1.1000, 1.1005), cd(1.1005, 1.1040)]
+    r = make(rows)
+    (e,) = obs(r)
+    ts = make_bars(rows)["ts_close"].to_list()
+    assert e.attrs["ob_idx"] == 6 and e.attrs["break_idx"] == 8 and e.known_at == ts[8]
+    assert dict(e.state) == {"touched_at": ts[7], "mitigated_close_at": None, "invalidated_at": ts[7], "ended_at": ts[7]}
+    assert all(t <= e.known_at for t in e.state.values() if t is not None)  # causal: no timestamp after known_at
+    f = r.features
+    assert f["ob_int_new"].to_list()[8] == 1  # the event exists ...
+    assert f["ob_int_n_bull"].to_list()[8] == 0 and f["ob_int_inside"].to_list()[8] == 0  # ... but is not active
+    assert math.isnan(f["ob_int_bull_age"].to_list()[8])
+    assert ups(r, e.event_id) == []  # never tracked
+    assert fold_state(e, [u for st in r.steps for u in st.state_updates], ts[-1])["invalidated_at"] == ts[7]
+    # bear mirror
+    (m,) = obs(make(rows, -1))
+    assert m.state["invalidated_at"] == ts[7] == m.state["ended_at"]
+    # replay stops at the first invalidation: a later bar that would touch/mitigate does not overwrite it
+    rows2 = _PRE + [cd(1.1000, 1.1005), cd(1.1005, 1.1019), cd(1.1019, 1.1045)]
+    (e2,) = obs(make(rows2))
+    assert e2.state["invalidated_at"] == ts[7] and e2.state["mitigated_close_at"] is None
+
+
 # ---------------------------------------------------------------- attributes
 def test_disp_score_and_fvg_left():
     b = make_bars(BASE, spread=SP)
@@ -196,6 +267,39 @@ def test_disp_score_and_fvg_left():
     (bear,) = obs(make(gap, -1))
     assert bear.attrs["fvg_left"] is True  # mirrored bear gap in the bear direction
     assert g.attrs["disp_score"] is not None
+
+
+def test_disp_score_window_excludes_the_ob_candle():
+    # OB candle (idx 6) has a huge body; the break bar (idx 7) a small one. disp_score is the max over (ob, c] only.
+    rows = _PRE[:6] + [cd(1.1022, 1.0995), cd(1.1000, 1.1032)]
+    b = make_bars(rows, spread=SP)
+    disp = Displacement("M5", atr_n=2)
+    scores = [disp.update(x).features["disp_score"] for x in b.iter_rows(named=True)]
+    (e,) = obs(make(rows))
+    assert e.attrs["ob_idx"] == 6 and scores[6] > scores[7]
+    assert e.attrs["disp_score"] == pytest.approx(scores[7])
+
+
+def gaps(rows, spread):
+    """{bar idx: direction} of the FVGs the composed detector sees (same params as make())."""
+    r = run_detector(FVG("M5", atr_n=2, spread_min_periods=1, k=0.1, q=1), make_bars(rows, spread=spread))
+    return {i: st.events[0].direction for i, st in enumerate(r.steps) if st.events}
+
+
+def test_fvg_left_excludes_gap_known_at_ob_bar_and_requires_same_direction():
+    # bull gap whose candle 3 IS the OB candle (idx 6; low 1.10235 > high[4] 1.10205): known_at == OB close, not in (ob, c]
+    rows = _PRE[:5] + [cd(1.1020, 1.1026), cd(1.1028, 1.1024), cd(1.1024, 1.1040)]
+    r = make(rows, spread=1e-4)
+    (e,) = obs(r)
+    assert e.attrs["ob_idx"] == 6 and e.attrs["fvg_left"] is False
+    assert gaps(rows, 1e-4).get(6) == 1  # a bull gap really formed at the OB bar (guards the fixture)
+    # opposite-direction gap inside (ob, c]: bear gap at idx 7 (high 1.10055 < low[5]) does not count for a bull OB
+    rows = _PRE + [cd(1.1000, 1.1005), cd(1.1005, 1.1040)]
+    r = make(rows)
+    assert gaps(rows, SP).get(7) == -1  # fixture: a bear gap formed at idx 7
+    (e,) = obs(r)
+    assert e.attrs["fvg_left"] is False
+    # and the same-direction gap inside the window still counts (see test_disp_score_and_fvg_left)
 
 
 LIQ = [cd(1.1020, 1.1015), cd(1.1015, 1.1008), cd(1.1008, 1.1000), cd(1.1002, 1.1010), cd(1.1010, 1.1020),
@@ -214,6 +318,18 @@ def test_liquidity_taken_swing_low_swept_by_ob_candle_extreme():
     stale = LIQ[:5] + [(1.1020, 1.1021, 1.0990, 1.1022)] + LIQ[5:] + [(1.1020, 1.1021, 1.0998, 1.1003), cd(1.1005, 1.1060)]
     es = obs(make(stale, spread=1e-4))
     assert all("swing_low" not in e.attrs["liquidity_types"] for e in es if e.attrs["ob_idx"] == 10)
+
+
+def test_liquidity_swing_confirmed_exactly_at_ob_close_does_not_count():
+    # swing low pivot idx 9 (n_int=2 -> known at idx 11 = the OB candle's close). The OB candle's bid_l is below the
+    # swing price, but the swing was not yet known when the candle closed -> not liquidity. Control: OB one bar later.
+    pre = LIQ[:9] + [cd(1.1020, 1.1005), cd(1.1008, 1.1015)]  # idx 9 pivot low (mid_l 1.10045), idx 10 up
+    at_close = pre + [cd(1.1012, 1.1006), cd(1.1006, 1.1050)]  # idx 11 OB candle (bid_l 1.10035 < 1.10045), 12 breaks
+    (e,) = [x for x in obs(make(at_close, spread=4e-4)) if x.attrs["ob_idx"] == 11]
+    assert e.attrs["liquidity_taken"] is False and e.attrs["liquidity_types"] == ()
+    later = pre + [cd(1.1008, 1.1012), cd(1.1012, 1.1006), cd(1.1006, 1.1050)]  # OB candle idx 12, swing known at 11
+    (e,) = [x for x in obs(make(later, spread=4e-4)) if x.attrs["ob_idx"] == 12]
+    assert e.attrs["liquidity_taken"] is True and e.attrs["liquidity_types"] == ("swing_low",)
 
 
 def test_liquidity_from_registry_round_level():

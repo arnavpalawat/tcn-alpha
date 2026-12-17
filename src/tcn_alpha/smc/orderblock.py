@@ -20,9 +20,14 @@ Event (type "order_block", id `ob:{tf}:{scale}:{break known_at}`; one break per 
   (bull) / high (bear) of the same scale that no bar between its pivot and the OB candle traded through, or (b) a
   non-placebo registry level of side SSL (bull) / BSL (bear) with known_at < OB close and swept_at None or >= OB
   close. EqualLevels is not consulted (follow-up). Swing scan is limited to the ring buffer.
-  Initial state {touched_at, mitigated_close_at, invalidated_at, ended_at: None}.
+  Initial state (USER DECISION #6): the buffered bars in (ob, c] (c INCLUDED, all with ts <= known_at, so causal)
+  are replayed against the zone with the same rules as the State section below (executable-side wick touch,
+  mid-close mitigation, mid-close invalidation, stopping at the first invalidation). The result is written into
+  {touched_at, mitigated_close_at, invalidated_at, ended_at} with those bars' timestamps (None if not reached),
+  so an OB can be born touched, mitigated or even already invalidated. An OB already invalidated at birth is
+  still emitted (with that state) but is NOT tracked, not counted as active, and gets no later updates.
 
-State (StateUpdates only, from bars strictly AFTER known_at; viz end-of-life keys)
+State (StateUpdates only for bars strictly AFTER known_at; bars up to known_at are in the initial state)
   touched_at          first WICK on the executable side: bull bid_l <= top (price returns DOWN, sells hit the bid);
                       bear ask_h >= bottom (UP, ask). Mid prices never decide touches (D3).
   mitigated_close_at  first mid_c inside [bottom, top]
@@ -33,7 +38,7 @@ State (StateUpdates only, from bars strictly AFTER known_at; viz end-of-life key
   blocks (D8): invalidation is terminal.
 
 Features (per scale s, prefix `ob_{s}_`; ATR = ATR[t-1]; NaN when unavailable), after this bar's processing, over
-ACTIVE (not invalidated/expired) OBs including one born at this bar:
+ACTIVE (not invalidated/expired) OBs including one born at this bar (unless born invalidated):
   new (+1/-1/0), no_candle, n_no_candle, n_bull, n_bear, inside (close within any active zone), n_near (active zones
   within `near_atr` ATR), and for side in {bull, bear} = the nearest active OB of that side by |distance| (newest
   wins ties): {side}_dist_atr / {side}_dist_pips (signed: close - top if above the zone, close - bottom if below,
@@ -121,7 +126,7 @@ class OrderBlocks(Detector):
         for lv in reversed(self._ms.scales[scale].by_id.values()):
             if lv.pivot_idx < first:
                 break
-            if lv.kind != -d or lv.known_at >= ob.ts or lv.pivot_idx >= ob.idx:
+            if lv.kind != -d or lv.known_at >= ob.ts:
                 continue
             between = [b for b in self._buf if lv.pivot_idx < b.idx < ob.idx]
             if d > 0 and ob.bid_l < lv.price and all(b.bid_l >= lv.price for b in between):
@@ -154,6 +159,7 @@ class OrderBlocks(Detector):
         types = self._liquidity(sc, d, ob)
         eid = f"{self.name}:{self.tf}:{sc}:{brk.known_at.isoformat()}"
         top, bottom = ob.h, ob.l
+        st, touched, mitigated, dead = self._replay(d, top, bottom, after)
         ev = Event(
             event_id=eid, type="order_block", direction=d, tf=self.tf, known_at=brk.known_at, anchor_at=ob.ts,
             top=top, bottom=bottom,
@@ -162,8 +168,23 @@ class OrderBlocks(Detector):
                    "body_top": max(ob.o, ob.c), "body_bottom": min(ob.o, ob.c),
                    "height_atr": (top - bottom) / atr if atr else None, "disp_score": disp, "fvg_left": fvg_left,
                    "liquidity_taken": bool(types), "liquidity_types": tuple(types)},
-            state={"touched_at": None, "mitigated_close_at": None, "invalidated_at": None, "ended_at": None})
-        return ev, _OB(eid, d, top, bottom, c, disp, fvg_left, bool(types))
+            state=st)
+        o = None if dead else _OB(eid, d, top, bottom, c, disp, fvg_left, bool(types), touched, mitigated)
+        return ev, o
+
+    @staticmethod
+    def _replay(d: int, top: float, bottom: float, bars: list[_Bar]) -> tuple[dict, bool, bool, bool]:
+        """Initial state from the bars in (ob, c]: (state dict, touched, mitigated, invalidated-at-birth)."""
+        st: dict[str, Any] = {"touched_at": None, "mitigated_close_at": None, "invalidated_at": None, "ended_at": None}
+        for b in bars:
+            if st["touched_at"] is None and ((b.bid_l <= top) if d > 0 else (b.ask_h >= bottom)):
+                st["touched_at"] = b.ts
+            if st["mitigated_close_at"] is None and bottom <= b.c <= top:
+                st["mitigated_close_at"] = b.ts
+            if (b.c < bottom) if d > 0 else (b.c > top):
+                st["invalidated_at"] = st["ended_at"] = b.ts
+                break
+        return st, st["touched_at"] is not None, st["mitigated_close_at"] is not None, st["ended_at"] is not None
 
     # ------------------------------------------------------------------ mitigation state
     def _track(self, bar: Bar, ts: Any) -> list[StateUpdate]:
@@ -238,7 +259,8 @@ class OrderBlocks(Detector):
                 none_now[sc] = True
                 continue
             events.append(ev)
-            self._active[sc].append(ob)
+            if ob is not None:
+                self._active[sc].append(ob)
             new_dir[sc] = ev.direction
         feats: dict[str, Any] = {}
         for sc in self.scales:
