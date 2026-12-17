@@ -1,6 +1,6 @@
 # SMC detector spec (v0, draft)
 
-> **Status:** draft v0, 2026-12-17. This is the build spec `docs/PLAN.md` asks for: causal, parameterized
+> **Status:** draft v0.1, 2026-12-17 (v0.1: data source switched to OANDA S5 bid/ask candles). This is the build spec `docs/PLAN.md` asks for: causal, parameterized
 > rules for every SMC detector, label and concept neuron. It is distilled from `research/smc/` (ranking
 > in `research/smc/README.md`, evidence and sources in files 01–06). **Defaults marked `PENDING Dn` are
 > proposals until the user settles decision Dn (§9).** Change this file when a decision lands and
@@ -25,7 +25,8 @@
 |---|---|
 | Time key | Store raw UTC timestamps. Derive all session features with a tz database (`zoneinfo`): `America/New_York` for ICT windows, `Europe/London` for London-clock features. **Never fixed UTC offsets.** |
 | FX day | 17:00 NY → 17:00 NY (rollover; 21:00 UTC in US summer, 22:00 UTC in winter). Week: Sun 17:00 NY → Fri 17:00 NY. `PENDING D5` |
-| Bars | Built from Dukascopy ticks: M1, M5, M15, H1, H4, D, W. Every bar is labeled by its **close** time. HTF bars align to the FX day. |
+| Source data | OANDA v20 **S5 bid/ask candles** (EURUSD 2010→; GBPUSD/USDJPY for concept pretraining only, decision d-84a9). S5 is the finest resolution we have: anything this spec calls "tick-level" means S5. Dukascopy/HistData are QA cross-checks only. |
+| Bars | Built from S5 by `src/smc_ml/data/bars.py`: M1, M5, M15, H1, H4, D, W, labeled by **close** time (`ts_close`, UTC). M1–H1 are UTC buckets; H4/D/W follow the NY clock and the 17:00 NY FX day. `mid_h`/`mid_l` are approximations (max/min of per-S5 (bid+ask)/2). Gaps are never filled. |
 | Price series | Geometry (swings, FVG, OB, structure) uses **mid**. Level breaches, sweeps and fills are tested on the **executable side**: BSL / buy fills on the **ask**, SSL / sell fills on the **bid**. Spread is a first-class column. `PENDING D3` |
 | Volatility unit | `ATR(14)` on the same timeframe. When ATR qualifies a bar's *own* event (displacement, sweep depth), use `ATR[t-1]`. Express all distances and sizes in ATR units, plus pips where cost matters. |
 | Break test | Close-based (`close` beyond the level) is the default for BOS/CHoCH and invalidation. Wick-based variants are separate columns. `PENDING D2` |
@@ -78,7 +79,7 @@ Tier comes from research/smc/README.md. Role is how the concept enters the syste
 ## 3. Dependency order
 
 ```
-ticks ─► bid/ask/mid bars + spread ─► ATR
+OANDA S5 bid/ask ─► bid/ask/mid bars + spread ─► ATR
   ├─► time features (killzones, opens, news, rollover)            [no price dependency]
   ├─► level registry: PDH/PDL…, session H/L, round numbers         [completed periods only]
   ├─► FVG (3-bar) ─► FVG fill state
@@ -161,7 +162,7 @@ Given level L (BSL case; SSL mirrors on the bid), with breach at bar t: `ask_hig
 wick_sweep        : close[t] <= L                                   known_at = t
 failed_breakout   : close[t] > L and close[t+j] < L for some j<=N   known_at = t+j
 held_breakout     : close[t] > L and no close back inside within N  known_at = t+N
-attrs: penetration_atr, bars_beyond, time_beyond (from ticks), level type
+attrs: penetration_atr, bars_beyond, time_beyond (from S5 candles, 5 s resolution), level type
 ```
 - Proposed `N=3` bars on the entry TF. `PENDING D6` (whether lag-N labels are acceptable).
 - The live neuron must predict the outcome **at bar t** from information up to t. The resolved class is a *delayed target*, never an input.
@@ -192,7 +193,7 @@ at bar c where BOS/CHoCH fires (D3):
 mitigation state (running): touched (wick, PENDING D2) / mitigated_close / invalidated (close beyond far edge)
 ```
 - Keep `disp`, `fvg_left` and `liquidity_taken` as separate attributes, not a baked-in "valid OB" flag. They are collinear, and stacking them made results worse in the one test.
-- FX tick volume counts quote updates, so do not use volumetric OB variants.
+- FX tick volume (OANDA S5 `volume`) counts quote updates, so do not use volumetric OB variants.
 
 ### D10. Dealing range and premium/discount
 `range = [last confirmed swing low, last confirmed swing high]` at the external scale. `pd_pos = (close − L)/(H − L)`. Also emit `retracement_depth` of the current leg. Continuous only: **no OTE/premium/discount bins**.
@@ -209,7 +210,7 @@ mitigation state (running): touched (wick, PENDING D2) / mitigated_close / inval
 
 (The UTC columns are arithmetic. Compute them with tz conversion, not from this table.) Sources disagree by 30–90 minutes on window edges, so the killzone table to freeze is `PENDING D7`.
 - Features: sin/cos of minute-of-day in **both** NY time and UTC, day of week, killzone one-hot, minutes since and until the next boundary, a US/EU DST-gap-week flag, midnight-open and 8:30-open distances, a 4pm London fix window flag with a month-end flag.
-- News: a point-in-time calendar. `time_to_next_event`, `time_since_event`, `in_blackout` (tiered windows calibrated from our own tick spreads). Surprise values are excluded.
+- News: a point-in-time calendar. `time_to_next_event`, `time_since_event`, `in_blackout` (tiered windows calibrated from our own S5 spreads). Surprise values are excluded.
 - Rollover: `in_rollover` (around 17:00 NY), a hard blackout for entries.
 
 ## 5. Setup generator (PLAN meta-labeling candidates)
@@ -240,8 +241,8 @@ S0 htf_state==bull (D5)  ->  S1 SSL sweep (D7, wick or failed breakout)
 ## 7. Evaluation protocol (what counts as signal)
 
 - **Placebo first.** Every concept or setup is compared to matched placebos: random zones of the same height, direction and distance; random entries with identical exits; and the 17-pip placebo grid for round numbers. A raw "% filled" or "% respected" means nothing alone (random levels score 47–52%, and touch-within-30-days is about 95% for anything).
-- **Outcome labels are separate from geometry.** Each target states its horizon, barriers, the rule for ties within a bar (resolve with ticks), and the censoring rule.
-- **Costs on the executable side.** Measure the EURUSD spread by UTC minute of day from Dukascopy (median, p90, p99, per DST regime) and add a slippage model. Note that OANDA spreads are wider (PLAN tension 1). Break-even win rate at 1:1 is `0.5 + c/(2s)`: with c=0.6 pip and a 5-pip stop, that is 56%.
+- **Outcome labels are separate from geometry.** Each target states its horizon, barriers, the rule for ties within a bar (resolve with S5 candles; if both barriers fall inside one S5 candle, count it as the stop being hit first), and the censoring rule.
+- **Costs on the executable side.** Measure the EURUSD spread by UTC minute of day from the OANDA S5 bid/ask (median, p90, p99, per DST regime) and add a slippage model. OANDA is also the live venue, so these are the costs we would actually pay; they are wider than ECN spreads (PLAN tension 1). Break-even win rate at 1:1 is `0.5 + c/(2s)`: with c=0.6 pip and a 5-pip stop, that is 56%.
 - **Overfitting:** purged and embargoed walk-forward, a trial log from day one, deflated Sharpe, PBO (CSCV), SPA against random-entry and always-flat baselines, and one sealed holdout.
 
 ## 8. Concept-bottleneck guidance
@@ -268,7 +269,7 @@ S0 htf_state==bull (D5)  ->  S1 SSL sweep (D7, wick or failed breakout)
 ## 10. First experiments (cheap, decisive; run before building the net)
 
 1. **Linear head on the causal concept features vs placebo features** → forward returns and triple-barrier outcomes. If concepts carry no more signal than placebo, the bottleneck will starve.
-2. **Round-number replication** (Osler) on EURUSD ticks: speed and size of the move 5–10 pips beyond 00/50 vs the placebo grid.
+2. **Round-number replication** (Osler) on EURUSD S5 data: speed and size of the move 5–10 pips beyond 00/50 vs the placebo grid.
 3. **Spread profile** by minute of day and DST regime (also validates T3).
 4. **Sweep outcome base rates** by level type, session and penetration depth, net of spread.
 5. **FVG/OB vs matched random zones** on our data (replicates the Forex Tester and algolego designs).
