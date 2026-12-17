@@ -35,17 +35,19 @@ import dataclasses
 import datetime as dt
 import hashlib
 import json
-from collections import Counter
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from typing import Any
 
 import polars as pl
 
+from tcn_alpha.smc.core import run_detector
 from tcn_alpha.smc.sessions import SessionFeatures
 from tcn_alpha.smc.suite import DETECTORS, SuiteResult, run_suite
 
+UTC_US = pl.Datetime("us", "UTC")
 KZ_NAMES = ("asia", "london", "ny_am", "london_close", "ny_pm")
-DROP_REASONS = ("sl_wrong_side", "tp_no_level", "tp_wrong_side", "rr_nonpositive", "rr_below_min")
+DROP_REASONS = ("sl_wrong_side", "tp_no_level", "rr_nonpositive", "rr_below_min")
 
 
 @dataclass(frozen=True)
@@ -111,8 +113,201 @@ def run_inputs(bars: pl.DataFrame, tf: str, news_events: pl.DataFrame | None = N
     """Run all 11 detectors (sessions with the optional point-in-time news calendar). One code path with live."""
     names = [n for n in DETECTORS if n != "sessions"]
     res = run_suite(bars, tf, names)
-    from tcn_alpha.smc.core import run_detector  # local: keeps the module header focused on the contract
-
     sess = run_detector(SessionFeatures(tf, news_events), bars)
     feats = res.features.join(sess.features, on="ts_close", how="left", maintain_order="left")
     return SuiteResult(res.events, res.state_updates, feats, res.seconds)
+
+
+# ----------------------------------------------------------------------------- indexing of detector output
+
+@dataclass
+class _Lvl:
+    price: float
+    side: str
+    group: str
+    ltype: str
+    scale: str | None
+    swept_at: dt.datetime | None = None
+
+
+@dataclass
+class _Fvg:
+    eid: str
+    d: int
+    top: float
+    bottom: float
+    known_idx: int
+    anchor_idx: int
+    ended: bool = False
+
+
+@dataclass
+class _S1:
+    eid: str
+    idx: int
+    level_id: str
+    level: float
+    group: str
+    ltype: str
+    s0_at: dt.datetime
+    kz: str | None
+
+
+@dataclass
+class _Setup:
+    d: int
+    s1: _S1
+    s2_id: str
+    s2_idx: int
+    s2_disp: bool
+    ob: dict | None
+    s3_idx: int
+    extreme: float
+    zone: tuple[float, float, str, str] | None = None  # top, bottom, type, s3_event_id
+
+
+def _index_events(res: SuiteResult, scale: str) -> tuple[dict, dict]:
+    """known_at -> [(kind, row, attrs)] and known_at -> [(event_id, changes)] for the types the generator reads."""
+    ev_at: dict[dt.datetime, list] = defaultdict(list)
+    for r in res.events.iter_rows(named=True):
+        t = r["type"]
+        kind = {"liq_level": "lvl", "sweep_breach": "s1", "order_block": "ob", "fvg": "fvg"}.get(t)
+        if t in ("bos", "choch") and r["detector"] == "structure":
+            kind = "st"
+        if kind is not None:
+            ev_at[r["known_at"]].append((kind, r, json.loads(r["attrs"])))
+    up_at: dict[dt.datetime, list] = defaultdict(list)
+    for u in res.state_updates.iter_rows(named=True):
+        if u["detector"] in ("registry", "equal_levels", "fvg"):
+            up_at[u["known_at"]].append((u["event_id"], json.loads(u["changes"])))
+    return ev_at, up_at
+
+
+# ----------------------------------------------------------------------------- the state machine
+
+class _Gen:
+    """One causal pass over the bars. At bar i it reads detector output with known_at == ts[i] and bar columns <= i."""
+
+    def __init__(self, bars: pl.DataFrame, res: SuiteResult, tf: str, p: SetupParams) -> None:
+        self.p, self.res, self.tf = p, res, tf
+        self.ts = bars["ts_close"].to_list()
+        self.ts_idx = {t: i for i, t in enumerate(self.ts)}
+        self.col = {c: bars[c].to_list() for c in ("ts_open", "mid_o", "mid_h", "mid_l", "mid_c", "ask_l", "bid_h")}
+        f = res.features
+        assert f["ts_close"].to_list() == self.ts, "features must be row-aligned with bars"
+        n = len(self.ts)
+        self.htf = f[f"htf_{p.htf}_{p.htf_scale}_state"].to_list()
+        kzc = {k: f[f"sess_kz_{k}"].to_list() for k in KZ_NAMES}
+        self.kz = [next((k for k in KZ_NAMES if kzc[k][i] == 1), None) for i in range(n)]
+        zeros = [0] * n
+        self.blackout = f["sess_news_in_blackout"].to_list() if "sess_news_in_blackout" in f.columns else zeros
+        self.rollover = f["sess_in_rollover"].to_list()
+        self.lv: dict[str, _Lvl] = {}
+        self.fvgs: list[_Fvg] = []
+        self.fvg_by_id: dict[str, _Fvg] = {}
+        self.pend: dict[int, list[_S1]] = {1: [], -1: []}
+        self.forming: list[_Setup] = []
+        self.active: list[_Setup] = []
+        self.rows: list[dict] = []
+        self.drops: Counter = Counter()
+        self.funnel: Counter = Counter()
+        self.state_since = self.ts[0] if n else None
+        self.prev_state: Any = None
+
+    # ---- inputs at bar i
+    def _apply(self, i: int, ev_at: dict, up_at: dict) -> None:
+        for kind, r, a in ev_at.get(self.ts[i], ()):
+            if kind == "lvl":
+                self.lv[r["event_id"]] = _Lvl(r["price"], a["side"], a["group"], a["level_type"], a.get("scale"))
+            elif kind == "fvg":
+                g = _Fvg(r["event_id"], r["direction"], r["top"], r["bottom"], i, self.ts_idx.get(r["anchor_at"], i))
+                self.fvgs.append(g)
+                self.fvg_by_id[g.eid] = g
+        for eid, ch in up_at.get(self.ts[i], ()):
+            if eid in self.lv:
+                lv = self.lv[eid]
+                lv.price = ch.get("level", lv.price)
+                if ch.get("swept_kind") == "breach":
+                    lv.swept_at = self.ts[i]
+            elif eid in self.fvg_by_id and ch.get("ended_at") is not None:
+                self.fvg_by_id[eid].ended = True
+
+    # ---- stages
+    def _s2(self, i: int, ev_at: dict) -> None:
+        p, ts = self.p, self.ts[i]
+        obs = [(r, a) for k, r, a in ev_at.get(ts, ()) if k == "ob"]
+        for kind, r, a in ev_at.get(ts, ()):
+            if kind != "st" or a["scale"] != p.scale:
+                continue
+            ok = r["type"] == "choch" or (p.allow_bos and a["disp_aligned"])
+            if not ok:
+                continue
+            d = r["direction"]
+            pend = [s for s in self.pend[d] if 1 <= i - s.idx <= p.W1]
+            if not pend:
+                self.funnel["s2_without_s1"] += 1
+                continue
+            s1 = pend[-1]
+            self.pend[d] = []  # every pending sweep of this side is explained by this break
+            ob = next(((o, oa) for o, oa in obs if oa["break_event_id"] == r["event_id"]), None)
+            lo, hi = s1.idx, i + 1
+            ext = min(self.col["mid_l"][lo:hi]) if d > 0 else max(self.col["mid_h"][lo:hi])
+            st = _Setup(d, s1, r["event_id"], i, bool(a["disp"]), ob[0] if ob and p.use_ob else None, i + p.s3_wait_bars, ext)
+            self.funnel["s2"] += 1
+            self.forming.append(st)
+
+    def _s1(self, i: int, ev_at: dict) -> None:
+        p, ts = self.p, self.ts[i]
+        for kind, r, a in ev_at.get(ts, ()):
+            if kind != "s1":
+                continue
+            d, g = -r["direction"], a["group"]  # breach below an SSL (direction -1) is the long side
+            lv = self.lv.get(a["level_id"])
+            why = None
+            if g == "placebo" or (p.s1_groups is not None and g not in p.s1_groups):
+                why = "group"
+            elif g == "swing" and (lv is None or lv.scale not in p.s1_swing_scales):
+                why = "swing_scale"
+            elif p.s1_min_pen_atr > 0 and not a["penetration_atr"] >= p.s1_min_pen_atr:
+                why = "penetration"
+            elif p.s1_close_back and a["close_beyond"]:
+                why = "no_close_back"
+            elif self.htf[i] != d:
+                why = "htf"
+            self.funnel[f"s1:{g}"] += 1
+            if why:
+                self.funnel[f"s1_rejected:{why}"] += 1
+                continue
+            self.pend[d].append(_S1(r["event_id"], i, a["level_id"], r["price"], g, a["level_type"], self.state_since, self.kz[i]))
+            self.funnel["s1"] += 1
+
+    def _zone(self, st: _Setup, i: int) -> bool:
+        p = self.p
+        fv = None
+        if p.use_fvg:
+            cands = [g for g in self.fvgs if g.d == st.d and not g.ended and st.s1.idx < g.anchor_idx <= st.s2_idx and g.known_idx <= i]
+            fv = max(cands, key=lambda g: g.known_idx, default=None)
+        ob = st.ob
+        if ob is not None and fv is not None:
+            hi, lo = min(ob["top"], fv.top), max(ob["bottom"], fv.bottom)
+            if lo < hi:
+                st.zone = (hi, lo, "ob+fvg", f"{ob['event_id']}+{fv.eid}")
+                return True
+            ob, fv = (ob, None) if p.zone_pref == "ob" else (None, fv)
+        if ob is not None:
+            st.zone = (ob["top"], ob["bottom"], "ob", ob["event_id"])
+        elif fv is not None:
+            st.zone = (fv.top, fv.bottom, "fvg", fv.eid)
+        return st.zone is not None
+
+    def _s3(self, i: int) -> None:
+        keep = []
+        for st in self.forming:
+            if i < st.s3_idx:
+                keep.append(st)
+            elif self._zone(st, i):
+                self.funnel["s3"] += 1
+                self.active.append(st)
+            else:
+                self.funnel["s3_no_zone"] += 1
+        self.forming = keep
