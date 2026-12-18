@@ -434,3 +434,67 @@ def test_weekend_exit_causality_entry_unchanged():
     b = one(run(cand(extra={"known_at": start + M5}), bars.head(4), horizon=50))  # truncated at the close bar
     assert a["entry_price"] == b["entry_price"] and a["t0"] == b["t0"] and a["entry_ts"] == b["entry_ts"]
     assert (a["exit_reason"], b["exit_reason"]) == ("weekend", "weekend")
+
+
+# ---- single-barrier fills mirror the P2.2 engine's first-touching S5 candle ---------------------------
+class TimeCosts:
+    """Slippage grows with the second-of-hour of `ts`, so a mis-timestamped fill is priced differently."""
+
+    def slippage(self, ts, side, kind):
+        return 1e-7 * (ts.minute * 60 + ts.second)
+
+    def commission(self, units):
+        return 0.0
+
+
+def _slip_at(minute, second):
+    return TimeCosts().slippage(T0.replace(minute=minute, second=second), 1, "stop")
+
+
+# (direction, sl, tp), bar-2 mid OHLC touching exactly one barrier, S5 candle 5 (t = 10:25) opening through it
+INTRA = {
+    "long_sl": (1, 1.0990, 1.1020, (1.1000, 1.1000, 1.0980, 1.0985), (1.0985, 1.0985, 1.0980, 1.0983)),
+    "long_tp": (1, 1.0990, 1.1020, (1.1000, 1.1030, 1.1000, 1.1028), (1.1025, 1.1030, 1.1025, 1.1028)),
+    "short_sl": (-1, 1.1010, 1.0980, (1.1000, 1.1020, 1.1000, 1.1015), (1.1015, 1.1020, 1.1015, 1.1018)),
+    "short_tp": (-1, 1.1010, 1.0980, (1.1000, 1.1000, 1.0970, 1.0972), (1.0975, 1.0975, 1.0970, 1.0972)),
+}
+
+
+def _intra(case, with_s5=True, spread=0.0):
+    d, sl, tp, bar, c5 = INTRA[case]
+    bars = make_bars([FLAT, FLAT, bar, FLAT], spread=spread)
+    s5 = make_s5(2, {5: c5}, spread=spread) if with_s5 else None
+    return d, sl, tp, bars, s5, c5
+
+
+@pytest.mark.parametrize("case,label", [("long_sl", -1), ("short_sl", -1), ("long_tp", 1), ("short_tp", 1)])
+def test_single_barrier_fills_at_first_touching_s5_open_and_prices_slippage_at_its_ts(case, label):
+    d, sl, tp, bars, s5, c5 = _intra(case)
+    r = one(run(cand(direction=d, sl=sl, tp=tp), bars, s5, costs=TimeCosts()))
+    assert (r["label"], r["tie_rule"]) == (label, "none")
+    slip = _slip_at(10, 25)  # S5 candle 5 of bar 2; the bar open (10:00) would price 6e-5 instead
+    assert slip != pytest.approx(_slip_at(10, 0))
+    assert r["exit_price"] == pytest.approx(c5[0] - d * slip, abs=1e-12)
+
+
+@pytest.mark.parametrize("case", list(INTRA))
+def test_single_barrier_without_s5_fills_at_level_priced_at_bar_close(case):
+    d, sl, tp, bars, _, _ = _intra(case)
+    for s5 in (None, make_s5(9, {})):
+        r = one(run(cand(direction=d, sl=sl, tp=tp), bars, s5, costs=TimeCosts()))
+        lvl = sl if "sl" in case else tp
+        assert r["exit_price"] == pytest.approx(lvl - d * _slip_at(15, 0), abs=1e-12)  # engine: ts_close
+        assert r["tie_rule"] == "none"
+
+
+@pytest.mark.parametrize("case", list(INTRA))
+@pytest.mark.parametrize("with_s5", [True, False])
+def test_label_matches_engine_on_intrabar_s5_gap_fills(case, with_s5):
+    from tcn_alpha.research import baselines as bl
+
+    d, sl, tp, bars, s5, _ = _intra(case, with_s5, spread=0.0002)
+    cfg = bl.BaselineConfig(horizon=5)
+    c = pl.DataFrame([cand(direction=d, sl=sl, tp=tp)]).with_columns(pl.col("known_at").dt.cast_time_unit("us"))
+    lab = bl.label_set(c, bars, s5, cfg, TimeCosts())
+    rep = bl.check_label_engine(lab, bars, s5, cfg, TimeCosts())
+    assert rep.n_barrier == 1 and rep.max_abs_dR_barrier < 1e-6
