@@ -11,20 +11,32 @@ Feature matrix (causal)
 - Context features (session, ATR percentile, spread) are separate, visible columns (spec §8) so the head
   does not need to route them through concept activations.
 
-Placebo (the null) — `placebo_table`
-- Default `circular_shift`: the whole concept table is rolled by ONE random offset (>= 10% of the series,
-  a multiple of `period` bars so time-of-day alignment is approximately kept). Every column keeps its exact
-  marginal distribution, its full autocorrelation (except one seam row) and the cross-column correlation
-  between concepts (they move together); only the alignment with price and labels is destroyed.
-  Context columns are NOT shifted, so the placebo head still sees real context. That is the right null for
-  "do concepts add information beyond what an equally structured, misaligned feature set would?".
-- Alternative `block_shuffle`: whole blocks of rows permuted jointly (marginals exact, autocorrelation kept
-  inside blocks, destroyed across block edges).
-- K independent placebo draws give a permutation-style rank p-value and a mean placebo metric per fold.
-- Caveat: concept<->context dependence is broken in the placebo (it is a misaligned concept set, not a
-  concept set that stayed consistent with context). Slow trends in a concept can be shared by shifted copies;
-  shifts >= 10% of the series and block shuffles limit that, and a trending-concept artefact would favour
-  the placebo (conservative for the premise).
+Placebo (the null) — `placebo_candidate_block` (default, "candidate_roll") and the legacy table methods
+- Candidates are EVENT-CONDITIONED (setup rows). A placebo that rolls the whole per-bar table by a random offset
+  lands the candidate rows on arbitrary non-event bars, so the placebo concept values come from a different
+  distribution than the real ones (setup-defining flags vs ordinary bars). That biases the null in both directions
+  (measured: mode A 8/8 false passes, mode B 7/8 false fails). Legacy `circular_shift` / `block_shuffle` are kept
+  only as diagnostics; `rule1_pass` is False unless the placebo is `candidate_roll`.
+- `candidate_roll`: the concept block AT THE CANDIDATE ROWS is rolled circularly among candidates by one random
+  offset (>= 10% of the stratum), WITHIN strata of (direction, session). Every concept column keeps its exact
+  candidate-conditional marginal, its autocorrelation along the candidate sequence, the cross-column
+  correlation, and its dependence on direction and session; only its alignment with the label is destroyed.
+  Context, direction, label and weights stay aligned. Same event machinery, so a no-edge world is a true null.
+- K independent draws; every draw is its own logged trial (`run_premise_test`).
+
+Rule 1 (d-d3c6 / d-0c31): deflated significance
+- Per candidate and arm the out-of-sample loss is kept (logloss for the logit head, squared error for ridge).
+  Each arm's trial series is x_a = weekly SUM of (L_placebo_ref - L_a): positive = better than the placebo. The
+  reference is the mean over placebo draws (leave-one-out for a draw's own series so draw and concept series have
+  comparable variance). Weekly bins remove most of the overlap/serial dependence between candidates.
+- Deflated Sharpe (Bailey & Lopez de Prado 2014): DSR = PSR(SR0), SR0 = expected_max_sharpe(N, V), N = EVERY trial
+  logged by this run (all heads x (variants + each placebo draw)) plus `prior_trials`, V = cross-trial variance of
+  the weekly-differential Sharpe ratios of the placebo draws (the null trials; unaffected by a real effect).
+  A head passes if DSR >= 1 - alpha. `rule1_pass` needs EVERY head to pass. Chosen over a permutation test because
+  K >= 499 refits of ~1000 columns x ~100 folds is infeasible, and because DSR is what d-d3c6 names and what the
+  other Phase 2 rules use. The fold-bootstrap CI and the rank p are reported as diagnostics only.
+- "Beats placebo" (rule 1) and "adds over context-only" are reported separately.
+- 2013 era split by fold `test_start`: per-era effect, CI and sign agreement (reported; same sign is rule 5).
 """
 
 from __future__ import annotations
@@ -32,14 +44,14 @@ from __future__ import annotations
 import datetime as dt
 import warnings
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
 
-from tcn_alpha.validation import cv, trials
+from tcn_alpha.validation import cv, stats, trials
 
 TS = "ts_close"
 NY = ZoneInfo("America/New_York")
@@ -48,6 +60,8 @@ _EXCLUDE_PREFIX = ("sess_", "reg_placebo_")  # sessions are CONTEXT; reg_placebo
 _EXCLUDE_SUFFIX = ("_running_high", "_running_low", "_last_high", "_last_low")  # raw price levels, not scale-free
 _EXCLUDE = {TS, "spread_flag"}
 _US = pl.Datetime("us", "UTC")
+ERA_CUT = dt.datetime(2013, 1, 1, tzinfo=dt.timezone.utc)  # d-0c31: data-era break, split by fold test_start
+_WEEK_US = 7 * 86_400 * 1_000_000
 
 
 def default_concept_cols(features: pl.DataFrame) -> list[str]:
@@ -155,6 +169,29 @@ def bars_per_day(features: pl.DataFrame) -> int:
     """Median number of bars per UTC day (the natural `period` for placebo_table)."""
     days = features[TS].cast(_US).dt.truncate("1d")
     return max(1, int(features.group_by(days.alias("d")).len()["len"].median()))
+
+
+def placebo_candidate_block(Xc: np.ndarray, strata: np.ndarray, rng: np.random.Generator, *, min_shift_frac: float = 0.1) -> np.ndarray:
+    """Placebo concept block for the CANDIDATE rows (rows of `Xc` = candidates in time order): within each stratum the
+    rows are rolled circularly by one random offset (>= `min_shift_frac` of the stratum; half of it if too small), so
+    each candidate gets the concept values of another candidate of the same (direction, session). Marginals, column
+    correlations and autocorrelation along the candidate sequence are exact; only the label alignment is destroyed."""
+    out = Xc.copy()
+    for s_ in np.unique(strata):
+        idx = np.flatnonzero(strata == s_)
+        m = idx.size
+        if m < 2:
+            continue
+        lo = max(1, int(np.ceil(min_shift_frac * m)))
+        shift = int(rng.integers(lo, m - lo + 1)) if m - lo >= lo else max(1, m // 2)
+        out[idx] = np.roll(Xc[idx], shift, axis=0)
+    return out
+
+
+def _strata(ctx: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """(direction, session) stratum id per candidate; session = argmax of the one-hot ctx columns, 3 = baseline/unknown."""
+    sess = np.where(np.isnan(ctx[:, :3]).any(axis=1), 3, np.where(ctx[:, :3].sum(axis=1) > 0, np.argmax(ctx[:, :3], axis=1), 3))
+    return (d > 0).astype(int) * 4 + sess
 
 
 # ----------------------------------------------------------------------------- heads and metrics (numpy only)
@@ -270,10 +307,12 @@ class PremiseConfig:
     embargo: dt.timedelta = dt.timedelta(days=1)  # only bites with include_future=True (cv.py); pure walk-forward purges only
     min_train: int = 200
     include_future: bool = False
-    l2: float = 20.0
+    l2: float | None = None  # None: prior-based `default_l2` (pre-registered, NOT tuned); a number fixes l2 for every variant
+    ridge_rho: float = 0.05  # prior: the whole feature block explains <= this share of var(ret_R) -> l2 = var(r) * k / rho
+    logit_rho: float = 0.25  # prior: the linear predictor has variance <= this (logit units^2) -> l2 = k / rho
     heads: tuple[str, ...] = ("logit",)  # "logit" on label==+1, "ridge" on ret_R
-    n_placebo: int = 20
-    placebo_method: str = "circular_shift"
+    n_placebo: int = 30
+    placebo_method: str = "candidate_roll"  # "circular_shift" / "block_shuffle" = legacy table-level (biased for event-conditioned candidates)
     placebo_period: int | None = None  # None: median bars per UTC day
     interact_direction: bool = True  # head sees [X, direction * X, direction]; no guessing which concepts are signed
     atr_n: int = 14
@@ -289,6 +328,18 @@ class PremiseConfig:
         return d
 
 
+def default_l2(head: str, k: int, r_train: np.ndarray, cfg: PremiseConfig) -> float:
+    """Pre-registered ridge strength from a prior, not from dev-data tuning. With standardized columns, a coefficient prior
+    variance tau^2 = rho / k bounds the explained variance of the whole block by rho; l2 = noise_var / tau^2.
+    ridge: noise_var = var(ret_R), rho = ridge_rho (0.05) -> l2 = 20 * k * var(r). logit: l2 = k / logit_rho (= 4k).
+    The same k gives the same l2 for concepts and every placebo draw, so the comparison stays like-for-like."""
+    if cfg.l2 is not None:
+        return float(cfg.l2)
+    if head == "ridge":
+        return float(np.var(r_train)) * k / cfg.ridge_rho
+    return k / cfg.logit_rho
+
+
 def _num(x):
     x = float(x)
     return x if np.isfinite(x) else None
@@ -297,7 +348,9 @@ def _num(x):
 def _clean_candidates(candidates: pl.DataFrame) -> pl.DataFrame:
     need = ["known_at", "direction", "label", "ret_R", "t0", "t1"]
     c = candidates.filter(~pl.col("censored")) if "censored" in candidates.columns else candidates
-    return c.drop_nulls(need).sort("known_at", maintain_order=True)
+    if "exit_reason" in c.columns:  # entry_beyond_barrier has no realized trade (null ret_R); "weekend" exits are valid trades: kept
+        c = c.filter(pl.col("exit_reason").is_null() | (pl.col("exit_reason") != "entry_beyond_barrier"))
+    return c.drop_nulls(need).sort("known_at", maintain_order=True)  # also drops any row with a null ret_R / label
 
 
 def _hard_cols(mat: np.ndarray, cols: Sequence[str]) -> list[str]:
@@ -322,22 +375,30 @@ def _fold_weights(events: pl.DataFrame, folds: list[cv.Fold], grid: list[dt.date
 
 
 def _cv_variant(X: np.ndarray, y: np.ndarray, r: np.ndarray, folds: list[cv.Fold], weights: list[np.ndarray], head: str,
-                l2: float) -> tuple[dict[str, np.ndarray], list[float]]:
+                cfg: PremiseConfig) -> tuple[dict[str, np.ndarray], list[float], np.ndarray, list[float]]:
+    """-> (per-fold metrics, selected-trade R, per-candidate OOS loss over the concatenated fold test rows, l2 used per fold)."""
     out = {m: np.full(len(folds), np.nan) for m in METRICS}
     sel_r: list[float] = []
+    losses: list[np.ndarray] = []
+    l2s: list[float] = []
     for k, f in enumerate(folds):
         tr, te, w = np.asarray(f.train), np.asarray(f.test), weights[k]
         st = Standardizer(X[tr])
         Ztr, Zte = st(X[tr]), st(X[te])
+        l2 = default_l2(head, Ztr.shape[1], r[tr], cfg)
+        l2s.append(l2)
         if head == "logit":
             beta = fit_logistic(Ztr, y[tr], w, l2)
             ptr, pte = (_sigmoid(predict_linear(beta, Z)) for Z in (Ztr, Zte))
             a, b = calibrate_expected_r(ptr, r[tr], w)
             er = a + b * pte
             out["logloss"][k], out["auc"][k] = log_loss(y[te], pte), auc(y[te], pte)
+            pc = np.clip(pte, 1e-12, 1 - 1e-12)
+            losses.append(-(y[te] * np.log(pc) + (1 - y[te]) * np.log(1 - pc)))
         elif head == "ridge":
             er = predict_linear(fit_ridge(Ztr, r[tr], w, l2), Zte)
             out["mse"][k], out["auc"][k] = float(np.mean((r[te] - er) ** 2)), auc(y[te], er)
+            losses.append((r[te] - er) ** 2)
         else:
             raise ValueError(f"unknown head {head!r}")
         if not (np.isfinite(er).all() and np.isfinite(Zte).all()):
@@ -347,7 +408,25 @@ def _cv_variant(X: np.ndarray, y: np.ndarray, r: np.ndarray, folds: list[cv.Fold
         if sel.any():
             out["exp_R"][k] = float(r[te][sel].mean())
             sel_r += r[te][sel].tolist()
-    return out, sel_r
+    return out, sel_r, np.concatenate(losses), l2s
+
+
+def cluster_bootstrap(values: np.ndarray, clusters: np.ndarray, rng: np.random.Generator, n_boot: int, alpha: float) -> dict:
+    """Mean of `values` with a percentile CI from resampling whole CLUSTERS (e.g. weeks) with replacement (ratio estimator:
+    total / count of the resampled clusters). Units inside a cluster share time and placebo bars, so they are not independent."""
+    ok = np.isfinite(values)
+    v, c = values[ok], clusters[ok]
+    if v.size == 0:
+        return {"delta": None, "lo": None, "hi": None, "n_folds": 0, "n_clusters": 0}
+    _, inv = np.unique(c, return_inverse=True)
+    tot, cnt = np.bincount(inv, weights=v), np.bincount(inv).astype(float)
+    out = {"delta": float(v.mean()), "lo": None, "hi": None, "n_folds": int(v.size), "n_clusters": int(tot.size)}
+    if tot.size < 2:
+        return out
+    pick = rng.integers(0, tot.size, (n_boot, tot.size))
+    means = tot[pick].sum(axis=1) / cnt[pick].sum(axis=1)
+    out["lo"], out["hi"] = (float(q) for q in np.quantile(means, [alpha / 2, 1 - alpha / 2]))
+    return out
 
 
 def paired_bootstrap(delta: np.ndarray, rng: np.random.Generator, n_boot: int, alpha: float) -> dict:
@@ -365,15 +444,82 @@ def _oriented(metric: str, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return (b - a) if metric in LOWER_BETTER else (a - b)
 
 
+@dataclass(frozen=True)
+class EraEffect:
+    delta: float | None
+    lo: float | None
+    hi: float | None
+    n_folds: int
+
+
+@dataclass(frozen=True)
+class HeadStats:
+    """Per-head rule-1 statistics. Positive deltas = concepts better (logloss/mse: placebo minus concepts)."""
+
+    head: str
+    metric: str
+    delta: float | None  # concepts vs mean placebo, fold means
+    ci_lo: float | None  # fold-bootstrap CI (diagnostic, NOT deflated)
+    ci_hi: float | None
+    auc_delta: float | None
+    auc_lo: float | None
+    auc_hi: float | None
+    p_rank: float
+    sr_weekly: float | None  # Sharpe of the weekly-summed per-candidate loss differential (concepts vs placebo)
+    n_weeks: int
+    sr_variance_null: float | None  # cross-trial variance of placebo-draw weekly Sharpe ratios
+    sr0: float | None  # expected max Sharpe over n_trials null trials
+    n_trials: int  # honest N used for the deflation
+    dsr: float | None
+    beats_placebo: bool  # dsr >= 1 - alpha
+    adds_over_context: bool  # concepts vs context-only fold CI strictly above 0 (reported separately, S4)
+    delta_vs_context: float | None
+    context_lo: float | None
+    context_hi: float | None
+    era: dict = field(default_factory=dict)  # {"pre": EraEffect, "post": EraEffect} as dicts
+    era_same_sign: bool | None = None
+
+
+@dataclass(frozen=True)
+class Rule1Result:
+    heads: tuple[HeadStats, ...]
+    n_trials: int  # this run's logged trials + prior_trials
+    n_trials_run: int
+    prior_trials: int
+    alpha: float
+    placebo_method: str
+    rule1_pass: bool  # EVERY head beats the placebo after deflation (and the placebo is the event-matched one)
+    adds_over_context_all: bool
+    era_same_sign_all: bool | None
+    reasons: tuple[str, ...]
+
+
+def _weekly(x: np.ndarray, wk: np.ndarray) -> np.ndarray:
+    """Sums of the per-candidate series `x` within each (non-empty) week bin `wk` (int)."""
+    _, inv = np.unique(wk, return_inverse=True)
+    return np.bincount(inv, weights=x)
+
+
+def _sr(x: np.ndarray) -> float:
+    return stats.sharpe(x) if x.size >= 2 else float("nan")
+
+
+def _era_effect(delta: np.ndarray, mask: np.ndarray, rng: np.random.Generator, cfg: PremiseConfig) -> EraEffect:
+    b = paired_bootstrap(delta[mask], rng, cfg.n_boot, cfg.alpha)
+    return EraEffect(b["delta"], b["lo"], b["hi"], b["n_folds"])
+
+
 def run_premise_test(candidates: pl.DataFrame, features: pl.DataFrame, bars: pl.DataFrame, *, log_path: Path,
                      config: PremiseConfig | None = None, concept_cols: Sequence[str] | None = None,
-                     experiment: str = "premise_test") -> dict:
+                     experiment: str = "premise_test", prior_trials: int = 0) -> dict:
     """Concepts+context vs placebo+context vs context-only (and hard-concepts+context) under purged walk-forward CV.
 
     `candidates`: labelled candidates (P2.3 schema + P2.4 labels: known_at, direction, label, ret_R, t0, t1, censored).
     `features`: suite per-bar features (ts_close + columns); `bars`: bars of the same series (context features).
-    `log_path` is REQUIRED (no implicit real trial log); every variant x head is logged with `trials.log_trial`.
-    Returns a JSON-safe dict (see `premise_verdict` for the Gate-2 summary).
+    `log_path` is REQUIRED (no implicit real trial log). Every variant x head AND every placebo draw is logged as its
+    own trial; the honest N = trials this run added to the log (`count_trials` delta, so pass a log you control)
+    + `prior_trials` (trials of other Phase 2 experiments the caller wants deflated over).
+    Returns a JSON-safe dict; `result["rule1"]` is `asdict(Rule1Result)` (see `premise_verdict` for the summary).
     """
     cfg = config or PremiseConfig()
     ev = _clean_candidates(candidates)
@@ -387,20 +533,32 @@ def run_premise_test(candidates: pl.DataFrame, features: pl.DataFrame, bars: pl.
     ctx = context_matrix(bars, ev["known_at"], atr_n=cfg.atr_n, pct_window=cfg.pct_window)
     hard = _hard_cols(mat, cols)
     hj = [cols.index(c) for c in hard]
+    Xc = gather(mat, idx)
+    strata = _strata(ctx, d)
 
-    X = {"concepts": _design(gather(mat, idx), ctx, d, cfg.interact_direction), "context": _design(None, ctx, d, False)}
+    X = {"concepts": _design(Xc, ctx, d, cfg.interact_direction), "context": _design(None, ctx, d, False)}
     if hard:
         X["concepts_hard"] = _design(gather(mat[:, hj], idx), ctx, d, cfg.interact_direction)
-    rng = np.random.default_rng(cfg.seed)
-    draws = [_design(gather(placebo_table(mat, rng, method=cfg.placebo_method, period=period), idx), ctx, d,
-                     cfg.interact_direction) for _ in range(cfg.n_placebo)]
+
+    def draw_design(k: int) -> np.ndarray:  # lazy: one design in memory at a time
+        rng_k = np.random.default_rng([cfg.seed, k])
+        if cfg.placebo_method == "candidate_roll":
+            xc = placebo_candidate_block(Xc, strata, rng_k)
+        else:  # legacy table-level placebo: biased for event-conditioned candidates
+            xc = gather(placebo_table(mat, rng_k, method=cfg.placebo_method, period=period), idx)
+        return _design(xc, ctx, d, cfg.interact_direction)
 
     folds = list(cv.walk_forward_folds(ev.select("t0", "t1"), test_span=cfg.test_span, embargo=cfg.embargo,
                                        min_train=cfg.min_train, include_future=cfg.include_future))
     if len(folds) < 2:
         raise ValueError(f"only {len(folds)} usable fold(s); need >= 2 for a paired comparison")
+    if cfg.n_placebo < 2:
+        raise ValueError("n_placebo must be >= 2 (leave-one-out placebo reference and null Sharpe variance)")
     grid = sorted(set(ev["t0"].to_list()) | set(ev["t1"].to_list()))
     weights = _fold_weights(ev, folds, grid)
+    test_rows = np.concatenate([np.asarray(f.test) for f in folds])
+    wk = (ev["known_at"].cast(_US).dt.epoch("us").to_numpy()[test_rows] // _WEEK_US).astype(np.int64)
+    era_post = np.array([f.test_start >= ERA_CUT for f in folds])
 
     res: dict = {
         "n_candidates": ev.height, "base_rate": float(y.mean()), "config": cfg.params(), "concept_cols": cols, "hard_cols": hard,
@@ -408,35 +566,89 @@ def run_premise_test(candidates: pl.DataFrame, features: pl.DataFrame, bars: pl.
                    "n_train": len(f.train), "n_test": len(f.test)} for f in folds],
         "variants": {}, "placebo_draws": {}, "comparisons": {},
     }
+    n_before = trials.count_trials(log_path=log_path)
+    n_logged = 0
     brng = np.random.default_rng(cfg.seed + 1)
+    per_head: dict = {}
+    fold_ids = [f.index for f in folds]
+
+    def log(head, name, nfeat, extra, weekly, means):
+        nonlocal n_logged
+        trials.log_trial(experiment, {**cfg.params(), "head": head, "variant": name, "n_features": nfeat, "n_candidates": ev.height,
+                                      "hard_cols": len(hard), **extra},
+                         folds=fold_ids, returns=weekly.tolist(), metrics={k: v for k, v in means.items() if v is not None},
+                         log_path=log_path)
+        n_logged += 1
+
     for head in cfg.heads:
         pm_ = PRIMARY[head]
-        runs = {name: _cv_variant(x, y, r, folds, weights, head, cfg.l2) for name, x in X.items()}
-        pruns = [_cv_variant(x, y, r, folds, weights, head, cfg.l2) for x in draws]
-        runs["placebo"] = ({m: _nanmean([p[0][m] for p in pruns], axis=0) for m in METRICS}, pruns[0][1])
+        runs = {name: _cv_variant(x, y, r, folds, weights, head, cfg) for name, x in X.items()}
+        pruns = []
+        for k in range(cfg.n_placebo):
+            pruns.append(_cv_variant(draw_design(k), y, r, folds, weights, head, cfg))
+        nfeat_p = draw_design(0).shape[1]
+        Lp = np.stack([p[2] for p in pruns])  # (K, n_test_rows)
+        Lbar = Lp.mean(axis=0)
+        K = cfg.n_placebo
+        runs["placebo"] = ({m: _nanmean([p[0][m] for p in pruns], axis=0) for m in METRICS}, [], Lbar, pruns[0][3])
         res["placebo_draws"][head] = {m: [_num(_nanmean(p[0][m])) for p in pruns] for m in METRICS}
-        for name, (met, sel_r) in runs.items():
-            nfeat = (draws[0] if name == "placebo" else X[name]).shape[1]
+        # trial series: weekly sum of (placebo reference loss - arm loss); positive = better than placebo
+        wk_arm = {name: _weekly(Lbar - runs[name][2], wk) for name in runs if name != "placebo"}
+        wk_draw = [_weekly((Lp.sum(axis=0) - Lp[k]) / (K - 1) - Lp[k], wk) for k in range(K)]
+        for name, (met, _sel, _loss, l2s) in runs.items():
+            nfeat = nfeat_p if name == "placebo" else X[name].shape[1]
             means = {m: _num(_nanmean(v)) for m, v in met.items()}
             res["variants"][f"{head}/{name}"] = {"per_fold": {m: [_num(x) for x in v] for m, v in met.items()}, "mean": means,
-                                                  "n_features": nfeat}
-            trials.log_trial(experiment, {**cfg.params(), "head": head, "variant": name, "n_features": nfeat,
-                                          "n_candidates": ev.height, "hard_cols": len(hard), "placebo_draws_averaged": name == "placebo"},
-                             folds=[f.index for f in folds], returns=sel_r, metrics={k: v for k, v in means.items() if v is not None},
-                             log_path=log_path)
+                                                  "n_features": nfeat, "l2": _num(np.mean(l2s))}
+            if name != "placebo":  # "placebo" is the mean of the draws below, not a trial of its own
+                log(head, name, nfeat, {"l2_used": float(np.mean(l2s))}, wk_arm[name], means)
+        for k, p in enumerate(pruns):
+            log(head, "placebo_draw", nfeat_p, {"draw": k}, wk_draw[k], {m: _num(_nanmean(v)) for m, v in p[0].items()})
         comp: dict = {}
-        for label, a, b in (("concepts_vs_placebo", "concepts", "placebo"), ("concepts_vs_context", "concepts", "context"),
-                            ("hard_vs_soft_concepts", "concepts_hard", "concepts")):
-            if a not in runs or b not in runs:
+        for label, a_, b_ in (("concepts_vs_placebo", "concepts", "placebo"), ("concepts_vs_context", "concepts", "context"),
+                              ("hard_vs_soft_concepts", "concepts_hard", "concepts")):
+            if a_ not in runs or b_ not in runs:
                 continue
-            comp[label] = {m: paired_bootstrap(_oriented(m, runs[a][0][m], runs[b][0][m]), brng, cfg.n_boot, cfg.alpha)
+            comp[label] = {m: paired_bootstrap(_oriented(m, runs[a_][0][m], runs[b_][0][m]), brng, cfg.n_boot, cfg.alpha)
                            for m in (pm_, "auc", "exp_R")}
-        # permutation-style rank test: where does the real concept statistic sit among K placebo draws?
-        stat = _nanmean(runs["concepts"][0][pm_])
+        stat = _nanmean(runs["concepts"][0][pm_])  # rank of the real statistic among the K placebo draws (diagnostic)
         pstats = np.array([_nanmean(p[0][pm_]) for p in pruns])
         worse_or_equal = (pstats <= stat) if pm_ in LOWER_BETTER else (pstats >= stat)
         comp["concepts_vs_placebo"]["p_rank"] = float((1 + worse_or_equal.sum()) / (len(pstats) + 1))
         res["comparisons"][head] = comp
+        per_head[head] = (runs, wk_arm["concepts"], wk_draw)
+
+    n_run = max(trials.count_trials(log_path=log_path) - n_before, n_logged)
+    n_trials = n_run + int(prior_trials)
+    heads_out = []
+    for head in cfg.heads:
+        pm_ = PRIMARY[head]
+        runs, x_c, x_draws = per_head[head]
+        comp = res["comparisons"][head]
+        vp, vc = comp["concepts_vs_placebo"], comp["concepts_vs_context"]
+        delta_f = _oriented(pm_, runs["concepts"][0][pm_], runs["placebo"][0][pm_])
+        eras = {"pre": _era_effect(delta_f, ~era_post, brng, cfg), "post": _era_effect(delta_f, era_post, brng, cfg)}
+        same = None
+        if eras["pre"].delta is not None and eras["post"].delta is not None:
+            same = bool(np.sign(eras["pre"].delta) == np.sign(eras["post"].delta) != 0)
+        v = float(np.nanvar([_sr(x) for x in x_draws], ddof=1)) if cfg.n_placebo >= 3 else float("nan")
+        sr = _sr(x_c)
+        sr0 = stats.expected_max_sharpe(n_trials, v) if np.isfinite(v) else float("nan")
+        dsr = stats.probabilistic_sharpe_ratio(x_c, sr0) if np.isfinite(sr) and np.isfinite(sr0) else float("nan")
+        beats = bool(np.isfinite(dsr) and dsr >= 1 - cfg.alpha)
+        heads_out.append(HeadStats(
+            head, pm_, vp[pm_]["delta"], vp[pm_]["lo"], vp[pm_]["hi"], vp["auc"]["delta"], vp["auc"]["lo"], vp["auc"]["hi"], vp["p_rank"],
+            _num(sr), int(x_c.size), _num(v), _num(sr0), n_trials, _num(dsr), beats, _excl_zero(vc[pm_]) > 0, vc[pm_]["delta"],
+            vc[pm_]["lo"], vc[pm_]["hi"], {k: asdict(e) for k, e in eras.items()}, same))
+    reasons = [f"{h.head}: DSR {h.dsr if h.dsr is None else round(h.dsr, 4)} < {1 - cfg.alpha}" for h in heads_out if not h.beats_placebo]
+    legacy = cfg.placebo_method != "candidate_roll"
+    if legacy:
+        reasons.append(f"placebo_method {cfg.placebo_method!r} is table-level (biased for event-conditioned candidates); rule 1 not credited")
+    signs = [h.era_same_sign for h in heads_out]
+    r1 = Rule1Result(tuple(heads_out), n_trials, n_run, int(prior_trials), cfg.alpha, cfg.placebo_method,
+                     bool(all(h.beats_placebo for h in heads_out) and not legacy), bool(all(h.adds_over_context for h in heads_out)),
+                     None if any(x is None for x in signs) else bool(all(signs)), tuple(reasons))
+    res["rule1"] = asdict(r1)
     return res
 
 
@@ -541,7 +753,7 @@ def zone_vs_random(zones: pl.DataFrame, bars: pl.DataFrame, *, config: ZoneConfi
     time (+- `match_window`) and on ATR (the closest-ATR 4*n_match eligible bars, then n_match drawn at random),
     evaluated with identical rules (`evaluate_zone`). Placebo bars exclude every real zone's decision bar.
     Result: pooled real/placebo fill, hit and mean net R, and per-zone paired differences (real - placebo) with
-    zone-level bootstrap CIs (zones overlap in time, so these CIs are optimistic), for all kinds and per kind."""
+    WEEK-CLUSTER bootstrap CIs (zones overlap in time and share placebo bars within +-match_window), for all kinds and per kind."""
     cfg = config or ZoneConfig()
     a = {c: bars[c].to_numpy().astype(float) for c in _BAR_COLS}
     ts = bars[TS].cast(_US).dt.epoch("us").to_numpy()
@@ -566,13 +778,13 @@ def zone_vs_random(zones: pl.DataFrame, bars: pl.DataFrame, *, config: ZoneConfi
         pool = pool[pool < len(ts) - 1]
         real = evaluate_zone(a, int(i0), d, tops[zi], bots[zi], cfg)
         if pool.size == 0:
-            rows.append((kinds[zi], real, []))
+            rows.append((kinds[zi], real, [], int(ts[i0] // _WEEK_US)))
             continue
         rng = np.random.default_rng([cfg.seed, zi])
         near = pool[np.argsort(np.abs(atr[pool] - atr[i0]), kind="stable")[: cfg.n_match * 4]]
         pick = rng.choice(near, size=cfg.n_match, replace=near.size < cfg.n_match)
         outs = [evaluate_zone(a, int(p), d, *placebo_zone(d, h, dist, a["mid_c"][p]), cfg) for p in pick]
-        rows.append((kinds[zi], real, outs))
+        rows.append((kinds[zi], real, outs, int(ts[i0] // _WEEK_US)))
     brng = np.random.default_rng(cfg.seed + 1)
     res = {"config": {"max_wait_bars": cfg.max_wait_bars, "horizon_bars": cfg.horizon_bars, "rr": cfg.rr, "buffer_pips": cfg.buffer_pips,
                       "cost_pips": cfg.cost_pips, "n_match": cfg.n_match, "seed": cfg.seed},
@@ -592,25 +804,27 @@ def _zone_summary(rows: list, rng: np.random.Generator, cfg: ZoneConfig) -> dict
 
     real = pooled([r[1] for r in rows])
     plc = pooled([o for r in rows for o in r[2]])
-    d_fill, d_hit, d_r = [], [], []
-    for _, re, ps in rows:
+    d_fill, d_hit, d_r, w_fill, w_res = [], [], [], [], []
+    for _, re, ps, wk in rows:
         pr = [p for p in ps if p[1]]
         d_fill.append(float(re[0]) - float(np.mean([p[0] for p in ps])) if ps else np.nan)
+        w_fill.append(wk)
         if re[1] and pr:
             d_hit.append(float(re[2]) - float(np.mean([p[2] for p in pr])))
             d_r.append(re[3] - float(np.mean([p[3] for p in pr])))
-    boot = lambda x: paired_bootstrap(np.array(x, float), rng, cfg.n_boot, cfg.alpha)  # noqa: E731
-    return {"real": real, "placebo": plc, "paired": {"fill_rate": boot(d_fill), "hit_rate": boot(d_hit), "mean_R": boot(d_r)}}
+            w_res.append(wk)
+    boot = lambda x, w: cluster_bootstrap(np.array(x, float), np.array(w, np.int64), rng, cfg.n_boot, cfg.alpha)  # noqa: E731
+    return {"real": real, "placebo": plc, "paired": {"fill_rate": boot(d_fill, w_fill), "hit_rate": boot(d_hit, w_res), "mean_R": boot(d_r, w_res)}}
 
 
 # ----------------------------------------------------------------------------- Gate 2 verdict, report, real-run entry point
 
 CAVEATS = (
     "Development data only (2010-2021); the sealed holdout is never touched.",
-    "Fold-level CIs treat folds as exchangeable draws; with few folds they are wide and with serial dependence still optimistic.",
-    "Zone-level CIs are optimistic: zones overlap in time and share placebo bars.",
+    "Rule 1 is judged by a Deflated Sharpe on the weekly concept-minus-placebo loss differential (N = every logged trial); fold-bootstrap CIs are undeflated diagnostics.",
+    "Zone CIs are week-cluster bootstraps (zones within a week share placebo bars and overlap); residual dependence across weeks is not modelled.",
     "Linear head only: a null result does not exclude nonlinear concept interactions (that is Phase 4's question).",
-    "Placebo breaks concept<->context dependence (see module docstring); the context-only variant is the reference for 'adds over context'.",
+    "Placebo rolls concept rows among candidates within (direction, session) strata; dependence of concepts on finer context is broken. The context-only variant is the reference for 'adds over context' (reported separately from 'beats placebo').",
 )
 
 
@@ -622,14 +836,14 @@ def _excl_zero(ci: dict | None) -> int:
 
 
 def premise_verdict(result: dict, zones: dict | None = None, *, head: str = "logit") -> dict:
-    """Gate-2 summary. 'Concepts beat placebo' = the paired out-of-sample log-loss AND AUC differences (concepts better
-    than placebo) have fold-bootstrap CIs strictly above 0. 'Supported' additionally needs the concepts to beat the
-    context-only head (otherwise the signal is context in disguise)."""
+    """Gate-2 summary. Rule 1 ('concepts beat placebo') = EVERY head passes the Deflated Sharpe test (`result["rule1"]`).
+    'Adds over context-only' is reported separately; 'supported' needs both. `head` only picks which head's effect
+    sizes fill the `effect` block; the status never depends on it."""
     comp = result["comparisons"][head]
     pm_ = PRIMARY[head]
     vs_p, vs_c = comp["concepts_vs_placebo"], comp["concepts_vs_context"]
-    beat = _excl_zero(vs_p[pm_]) > 0 and _excl_zero(vs_p["auc"]) > 0
-    adds = _excl_zero(vs_c[pm_]) > 0
+    r1 = result["rule1"]
+    beat, adds = bool(r1["rule1_pass"]), bool(r1["adds_over_context_all"])
     hs = comp.get("hard_vs_soft_concepts")
     if hs is None:
         leak = "No hard (flag/state) concepts among the features, so the soft-vs-hard leakage gap could not be measured."
@@ -642,7 +856,8 @@ def premise_verdict(result: dict, zones: dict | None = None, *, head: str = "log
     status = "supported" if beat and adds else ("beats_placebo_but_not_context" if beat else "not_supported")
     out = {
         "experiment": "P2.7 premise test (spec §10 exp 1 and 5)", "head": head, "status": status,
-        "concepts_beat_placebo": bool(beat), "concepts_add_over_context": bool(adds),
+        "rule1_pass": beat, "concepts_beat_placebo": beat, "concepts_add_over_context": adds, "rule1": r1,
+        "era_same_sign": r1["era_same_sign_all"],
         "effect": {"metric": pm_, "delta_concepts_over_placebo": vs_p[pm_]["delta"], "ci": [vs_p[pm_]["lo"], vs_p[pm_]["hi"]],
                    "auc_delta": vs_p["auc"]["delta"], "auc_ci": [vs_p["auc"]["lo"], vs_p["auc"]["hi"]],
                    "exp_R_delta": vs_p["exp_R"]["delta"], "exp_R_ci": [vs_p["exp_R"]["lo"], vs_p["exp_R"]["hi"]],
@@ -668,6 +883,10 @@ def render_report(result: dict, verdict: dict, zones: dict | None = None) -> str
          f"- {e['metric']} advantage over placebo: {f(e['delta_concepts_over_placebo'])}  CI [{f(e['ci'][0])}, {f(e['ci'][1])}]  ({e['convention']})",
          f"- AUC advantage: {f(e['auc_delta'])}  CI [{f(e['auc_ci'][0])}, {f(e['auc_ci'][1])}]; expected-R advantage: {f(e['exp_R_delta'])}  "
          f"CI [{f(e['exp_R_ci'][0])}, {f(e['exp_R_ci'][1])}]",
+         *[f"- RULE 1 head {h['head']}: DSR {h['dsr']} (SR0 {h['sr0']}, weekly SR {h['sr_weekly']}, N={h['n_trials']}) beats placebo: {h['beats_placebo']}; "
+           f"adds over context: {h['adds_over_context']}; era pre {h['era']['pre']['delta']} / post {h['era']['post']['delta']} same sign: {h['era_same_sign']}"
+           for h in verdict["rule1"]["heads"]],
+         f"- rule1_pass (every head): {verdict['rule1']['rule1_pass']}; reasons: {list(verdict['rule1']['reasons'])}",
          f"- rank among {e['n_placebo_draws']} placebo draws: p = {e['p_rank_vs_placebo_draws']:.3f}",
          f"- vs context-only: {f(verdict['vs_context_only']['delta'])}  CI [{f(verdict['vs_context_only']['ci'][0])}, {f(verdict['vs_context_only']['ci'][1])}]",
          f"- concept leakage: {verdict['concept_leakage_note']}", "", "## Variants (out-of-sample means over folds)", "",
@@ -675,8 +894,8 @@ def render_report(result: dict, verdict: dict, zones: dict | None = None) -> str
     for k, v in result["variants"].items():
         m = v["mean"]
         L.append(f"| {k} | {v['n_features']} | " + " | ".join("n/a" if m.get(c) is None else f"{m[c]:.4f}" for c in ("logloss", "auc", "exp_R", "n_sel", "mse")) + " |")
-    L += ["", "## Placebo", "", f"{result['config']['placebo_method']} of the whole concept table, {result['config']['n_placebo']} draws "
-          "(marginals and autocorrelation preserved; alignment with price destroyed; context columns unshifted).", ""]
+    L += ["", "## Placebo", "", f"{result['config']['placebo_method']}, {result['config']['n_placebo']} draws, each logged as its own trial "
+          "(candidate-row roll within direction x session: marginals and autocorrelation preserved; alignment with the label destroyed; context unshifted).", ""]
     if zones is not None:
         L += ["## FVG / OB vs matched random zones (net of executable-side spread)", "", "| set | n | fill rate | resolved | hit rate | mean R |", "|---|---|---|---|---|---|"]
         for k in [k for k in zones if k not in ("config", "n_zones", "n_evaluated")]:
@@ -712,7 +931,8 @@ def build_parser():
     p.add_argument("--candidates", type=Path, required=True, help="parquet of P2.3 candidates + P2.4 labels (label_candidates output)")
     p.add_argument("--out", type=Path, default=Path("reports/premise/report.md"))
     p.add_argument("--log", type=Path, default=None, help="trial log (default: the project trial log)")
-    p.add_argument("--n-placebo", type=int, default=20)
+    p.add_argument("--n-placebo", type=int, default=30)
+    p.add_argument("--prior-trials", type=int, default=0, help="trials of other Phase 2 experiments to deflate over (d-0c31)")
     p.add_argument("--heads", default="logit,ridge")
     p.add_argument("--seed", type=int, default=0)
     return p
@@ -730,7 +950,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     res = suite.run_suite(bars, a.tf)
     cands = pl.read_parquet(a.candidates)
     cfg = PremiseConfig(n_placebo=a.n_placebo, heads=tuple(a.heads.split(",")), seed=a.seed)
-    out = run_premise_test(cands, res.features, bars, config=cfg, log_path=a.log or trials.default_log_path())
+    out = run_premise_test(cands, res.features, bars, config=cfg, log_path=a.log or trials.default_log_path(), prior_trials=a.prior_trials)
     zones = zone_vs_random(zones_from_events(res.events), bars)
     verdict = premise_verdict(out, zones, head=cfg.heads[0])
     write_report(a.out, out, verdict, zones)
