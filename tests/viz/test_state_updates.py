@@ -50,10 +50,10 @@ def test_mitigated_update_ends_box(bars):
 
 def test_updates_fold_in_order(bars):
     c = bars["ts_close"].to_list()
-    # frame order is reversed on purpose: known_at order must win. Earliest key (mitigated) is c[30]; later filled_at c[22] is earliest overall.
-    u = upd([("z1", c[26], {"filled_at": c[22], "status": "filled"}), ("z1", c[20], {"mitigated_at": c[30], "status": "partial"})])
+    # frame order is reversed on purpose: known_at order must win. Earliest key (mitigated) is c[30]; later filled_at c[26] (== its update known_at) is earliest overall.
+    u = upd([("z1", c[26], {"filled_at": c[26], "status": "filled"}), ("z1", c[20], {"mitigated_at": c[30], "status": "partial"})])
     (it,) = parse_events(ev(bars), state_updates=u, as_of=END)
-    assert it.state["status"] == "filled" and it.ended_at == c[22]
+    assert it.state["status"] == "filled" and it.ended_at == c[26]
     u2 = upd([("z1", c[28], {"ended_at": c[28]}), ("z1", c[20], {"mitigated_at": c[24]})])
     (it,) = parse_events(ev(bars), state_updates=u2, as_of=END)
     assert it.ended_at == c[28]  # ended_at takes precedence over the *_at keys

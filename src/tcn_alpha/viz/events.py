@@ -65,6 +65,15 @@ class Item:
     ended_at: dt.datetime | None
     attrs: dict
     state: dict
+    born_ended: bool = False  # zone whose initial state already ended at/before known_at (causal replay)
+
+
+def end_key(state: dict) -> str | None:
+    """Name of the state key that determines the end time (mirrors `_end_time`)."""
+    if state.get("ended_at") is not None:
+        return "ended_at"
+    ends = [(to_utc(state[k]), k) for k in END_KEYS if state.get(k) is not None]
+    return min(ends)[1] if ends else None
 
 
 def _end_time(state: dict) -> dt.datetime | None:
@@ -90,8 +99,12 @@ def _group_updates(events: pl.DataFrame, updates: pl.DataFrame, as_of: dt.dateti
             raise ValueError(f"state update for unknown event {eid}")
         if at < born[eid]:
             raise ValueError(f"{eid}: state update known_at {at} precedes event known_at {born[eid]} (look-ahead)")
+        ch = _as_dict(r["changes"])
+        upd_end = _end_time(ch)
+        if upd_end is not None and upd_end < at:
+            raise ValueError(f"{eid}: state update known_at {at} reports an end {upd_end} before itself (look-ahead)")
         if as_of is None or at <= as_of:
-            rows.append((at, i, eid, _as_dict(r["changes"])))
+            rows.append((at, i, eid, ch))
     out: dict[str, list[dict]] = {}
     for _, _, eid, ch in sorted(rows, key=lambda x: (x[0], x[1])):
         out.setdefault(eid, []).append(ch)
@@ -114,15 +127,19 @@ def parse_events(events: pl.DataFrame, level_types: frozenset[str] = LEVEL_TYPES
         for ch in folded.get(str(r["event_id"]), ()):
             state = {**state, **ch}
         end = _end_time(state)
-        if end is not None and end < known:
-            raise ValueError(f"{r['event_id']}: ended_at {end} precedes known_at {known}")
         top, bottom, price = r.get("top"), r.get("bottom"), r.get("price")
-        if top is not None and bottom is not None:
+        is_zone = top is not None and bottom is not None
+        born_ended = end is not None and end < known
+        if born_ended and not is_zone:
+            raise ValueError(f"{r['event_id']}: ended_at {end} precedes known_at {known}")
+        if end is not None and end < anchor:
+            raise ValueError(f"{r['event_id']}: ended_at {end} precedes anchor_at {anchor}")
+        if is_zone:
             kind = "zone"
         elif price is None:
             raise ValueError(f"{r['event_id']}: needs price or top/bottom")
         else:
             kind = "level" if (str(r["type"]).lower() in level_types or end is not None) else "point"
         items.append(Item(str(r["event_id"]), str(r["type"]), kind, int(r["direction"] or 0), r.get("tf"),
-                          known, anchor, price, top, bottom, end, attrs, state))
+                          known, anchor, price, top, bottom, end, attrs, state, born_ended))
     return items
