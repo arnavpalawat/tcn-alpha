@@ -91,7 +91,8 @@ def test_extract_excludes_sealed_and_verifies(tmp_path):
     for y, ts in ((2023, dt.datetime(2023, 6, 1)), (2024, dt.datetime(2024, 6, 1))):
         _bars(bars.bars_path(src, "EUR_USD", "M5", y), [ts])
     files = mr.build_extract(tmp_path / "out", instrument="EUR_USD", tfs=["M5"],
-                             start=dt.datetime(2023, 1, 1, tzinfo=UTC), root=src)
+                             start=dt.datetime(2023, 1, 1, tzinfo=UTC), root=src,
+                             purpose="validation")
     assert [p.stem for p in files] == ["2023"]
     mr.assert_extract_clean(files)
 
