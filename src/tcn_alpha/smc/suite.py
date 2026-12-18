@@ -218,13 +218,21 @@ def chart_windows(events: pl.DataFrame, bars: pl.DataFrame, n: int, half: int = 
     return out
 
 
-def render_charts(res: SuiteResult, bars: pl.DataFrame, tf: str, out_dir: Path, n: int) -> list[str]:
+def render_charts(res: SuiteResult, bars: pl.DataFrame, tf: str, out_dir: Path, n: int, errors: list[str] | None = None) -> list[str]:
+    """Render up to n charts. A chart that cannot be built (malformed event, e.g. ended_at < known_at) is recorded in
+    `errors` and skipped so one bad event does not lose the whole run's summary."""
     paths = []
     for old in out_dir.glob("*.html"):  # a rerun replaces the set, never mixes two runs
         old.unlink()
     for det, typ, t0, t1 in chart_windows(res.events, bars, n):
         p = out_dir / f"{det}__{typ}__{t0:%Y%m%dT%H%M}.html"
-        render(bars, res.events, t0, t1, tf, p, state_updates=res.state_updates, title=f"{det}/{typ} {tf} {t0:%Y-%m-%d %H:%M} to {t1:%H:%M} UTC")
+        try:
+            render(bars, res.events, t0, t1, tf, p, state_updates=res.state_updates, title=f"{det}/{typ} {tf} {t0:%Y-%m-%d %H:%M} to {t1:%H:%M} UTC")
+        except ValueError as e:
+            if errors is None:
+                raise
+            errors.append(f"{det}/{typ} {t0:%Y-%m-%dT%H:%M}: {e}")
+            continue
         paths.append(str(p))
     return paths
 
@@ -269,16 +277,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--t1-cuts", type=int, default=50, help="random cuts (+ structural cuts + fork check) for the T1 spot-check (0 = skip)")
     p.add_argument("--detectors", nargs="*")
     p.add_argument("--source", choices=("bars", "candles"), default="bars", help="bars = on-disk bars; candles = S5 -> bars in memory")
-    p.add_argument("--warmup-days", type=int, help="candles source: earlier days fed to the detectors (default 30; bars source: 0)")
+    p.add_argument("--warmup-days", type=int, help="earlier days fed to the detectors, not reported (default 30; 0 = none)")
     a = p.parse_args(argv)
     t0, t1 = to_utc(a.start), to_utc(a.end)
     if t0 < splits.SPLIT.dev_start or t1 > splits.SPLIT.dev_end:  # the guard only seals the holdout; sign-off is dev years only
         raise SystemExit(f"window must lie inside the development split {splits.SPLIT.dev_start:%Y-%m-%d}..{splits.SPLIT.dev_end:%Y-%m-%d}")
-    wu = a.warmup_days if a.warmup_days is not None else (30 if a.source == "candles" else 0)
+    wu = 30 if a.warmup_days is None else a.warmup_days
     if a.source == "candles":
         bars = load_candle_bars(a.instrument, a.tf, t0, t1, wu)
-    else:
-        bars = splits.load_bars(a.instrument, a.tf, t0, t1, purpose="development")
+    else:  # warm-up bars come from the same guarded loader, clipped to the development start
+        bars = splits.load_bars(a.instrument, a.tf, max(t0 - dt.timedelta(days=wu), splits.SPLIT.dev_start), t1, purpose="development")
     if bars.height == 0:
         raise SystemExit(f"no bars for {a.instrument} {a.tf} {a.start}..{a.end} ({a.source}) under {config.data_dir()}")
     out = a.out or config.data_dir() / "derived" / "detectors" / f"{a.instrument}_{a.tf}_{t0:%Y%m%d}_{t1:%Y%m%d}"
@@ -292,7 +300,11 @@ def main(argv: list[str] | None = None) -> int:
         summary["t1_spot_check"] = t1_spot_check(bars, a.tf, a.detectors, k=a.t1_cuts)
     for name, df in (("events", res.events), ("state_updates", res.state_updates), ("features", res.features)):
         df.write_parquet(out / f"{name}.parquet")
-    summary["charts"] = render_charts(res, bars, a.tf, out / "charts", a.charts) if a.charts else []
+    chart_errors: list[str] = []
+    summary["charts"] = render_charts(res, bars, a.tf, out / "charts", a.charts, chart_errors) if a.charts else []
+    summary["chart_errors"] = chart_errors
+    for e in chart_errors:
+        print(f"CHART ERROR {e}", file=sys.stderr)
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=lambda o: None if isinstance(o, float) and math.isnan(o) else str(o)))
     print(out)
     failed = {n: v["error"] for n, v in summary.get("t1_spot_check", {}).items() if not v["ok"]}
