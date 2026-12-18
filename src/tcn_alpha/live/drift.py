@@ -136,3 +136,72 @@ def fill_stats(records: list[FillRecord]) -> dict:
                      "ratio": round(mean_adv / mean_ass, 2) if mean_ass > 0 else None}
     out["untracked"] = sum(1 for r in records if r.adverse_pips is None)
     return out
+
+
+def _jsonable(x):
+    if dataclasses.is_dataclass(x):
+        return {k: _jsonable(v) for k, v in dataclasses.asdict(x).items()}
+    if isinstance(x, Mapping):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, (dt.datetime, dt.date)):
+        return x.isoformat()
+    return x
+
+
+def daily_report(instrument: str, day: dt.date, records: list[FillRecord], agreement: Mapping | None = None,
+                 reconciliation=None, risk=None) -> dict:
+    """Everything the drift report shows, as plain data. `ok` is False if any part shows drift."""
+    stats = fill_stats(records)
+    slip_bad = [k for k, v in stats.items() if isinstance(v, dict) and v.get("ratio") is not None and v["ratio"] > 2.0]
+    agree_ok = None if agreement is None else all(getattr(r, "ok", False) for r in agreement.values())
+    rec_ok = None if reconciliation is None else reconciliation.ok
+    killed = None if risk is None else risk.killed
+    ok = not slip_bad and agree_ok is not False and rec_ok is not False and not killed
+    return {"instrument": instrument, "day": day, "ok": ok, "fills": stats, "slippage_over_2x": slip_bad,
+            "agreement_ok": agree_ok, "agreement": agreement or {}, "reconciliation_ok": rec_ok,
+            "reconciliation": reconciliation, "risk_killed": killed,
+            "risk_drawdown": None if risk is None else round(risk.drawdown, 4)}
+
+
+def render_markdown(rep: Mapping) -> str:
+    flag = lambda v: "n/a" if v is None else ("OK" if v else "DRIFT")  # noqa: E731
+    lines = [f"# Drift report — {rep['instrument']} {rep['day']}", "",
+             f"**Overall: {'OK' if rep['ok'] else 'DRIFT — investigate before trading'}**", "",
+             "| check | status |", "|---|---|",
+             f"| fill slippage vs cost-model assumption (<= 2x) | {flag(not rep['slippage_over_2x'])} |",
+             f"| signal agreement (live vs re-downloaded history) | {flag(rep['agreement_ok'])} |",
+             f"| broker state vs OANDA (reconcile) | {flag(rep['reconciliation_ok'])} |",
+             f"| risk kill switch | {'KILLED: ' + rep['risk_killed'] if rep['risk_killed'] else 'armed'} |", "",
+             "## Fills (adverse pips; positive = worse than the reference price)", "",
+             "| kind | n | mean | p90 | assumed | ratio |", "|---|---|---|---|---|---|"]
+    for kind, v in rep["fills"].items():
+        if isinstance(v, dict):
+            lines.append(f"| {kind} | {v['n']} | {v['mean_adverse_pips']} | {v['p90_adverse_pips']} | {v['mean_assumed_pips']} | {v['ratio']} |")
+    lines.append(f"\nFills without a tracked reference price: {rep['fills'].get('untracked', 0)}")
+    if rep["reconciliation"] is not None and not rep["reconciliation_ok"]:
+        lines += ["", "## Broker state differences", "", f"`{_jsonable(rep['reconciliation'])}`"]
+    if rep["agreement"]:
+        lines += ["", "## Signal agreement by timeframe", ""]
+        lines += [f"- {tf}: {'OK' if getattr(r, 'ok', False) else 'DRIFT'}" for tf, r in rep["agreement"].items()]
+    return "\n".join(lines) + "\n"
+
+
+def write_report(root: Path, rep: Mapping, records: list[FillRecord]) -> Path:
+    """data_dir()/drift/<INST>/<day>/report.{md,json} + fills.parquet (atomic writes; rerunning a day overwrites)."""
+    out = root / "drift" / rep["instrument"] / str(rep["day"])
+    out.mkdir(parents=True, exist_ok=True)
+
+    def atomic(name: str, data: bytes) -> None:
+        tmp = out / (name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, out / name)
+
+    atomic("report.json", json.dumps(_jsonable(rep), indent=1, default=str).encode())
+    atomic("report.md", render_markdown(rep).encode())
+    if records:
+        tmp = out / "fills.parquet.tmp"
+        pl.DataFrame([dataclasses.asdict(r) for r in records]).write_parquet(tmp)
+        os.replace(tmp, out / "fills.parquet")
+    return out

@@ -8,6 +8,7 @@ import pytest
 from tcn_alpha.backtest.broker import Broker, Fill, Order, Position
 from tcn_alpha.backtest.costs import CostModel
 from tcn_alpha.live import drift, risk
+from tcn_alpha.live.execution import Reconciliation
 
 UTC = dt.timezone.utc
 T = dt.datetime(2026, 12, 16, 15, 0, tzinfo=UTC)  # Wed 10:00 NY: liquid hours, no rollover, no news
@@ -105,3 +106,26 @@ def test_slippage_feeds_divergence_kill_but_limits_do_not():
                     fill(f"t{i}", "tp", f"p{i}", -1, 1.2, "take_profit")]
         tb.on_bar({"ts_close": T})
     assert rm.killed and "slippage" in rm.killed and len(rm._slippage) == 30  # 30 market fills, no limit fills
+
+
+def test_daily_report_flags_each_kind_of_drift_and_writes_files(tmp_path):
+    fb, tb = tracked()
+    o = tb.submit(Order(side=1, units=1000))
+    fb.queue = [fill("f1", o.id, "p1", 1, 1.10011, "entry")]  # 0.1 pip: exactly as assumed
+    tb.on_bar({"ts_close": T})
+    good = type("A", (), {"ok": True})()
+    rep = drift.daily_report("EUR_USD", T.date(), tb.records, {"M5": good}, Reconciliation(), risk.RiskManager(equity=1))
+    assert rep["ok"] and rep["fills"]["market"]["ratio"] == pytest.approx(1.0)
+    out = drift.write_report(tmp_path, rep, tb.records)
+    assert out == tmp_path / "drift" / "EUR_USD" / "2026-12-16"
+    assert "Overall: OK" in (out / "report.md").read_text()
+    assert json.loads((out / "report.json").read_text())["ok"] is True
+    assert pl.read_parquet(out / "fills.parquet").height == 1
+    bad = type("A", (), {"ok": False})()
+    assert not drift.daily_report("EUR_USD", T.date(), tb.records, {"M5": bad})["ok"]
+    assert not drift.daily_report("EUR_USD", T.date(), tb.records, reconciliation=Reconciliation(venue_only_trades=("9",)))["ok"]
+    fb.queue = [fill("f2", tb.submit(Order(side=1, units=1000)).id, "p2", 1, 1.10050, "entry")]  # 4 pips
+    tb.on_bar({"ts_close": T})
+    rep2 = drift.daily_report("EUR_USD", T.date(), tb.records)
+    assert not rep2["ok"] and rep2["slippage_over_2x"] == ["market"]
+    assert "DRIFT" in drift.render_markdown(rep2)
