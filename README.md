@@ -59,15 +59,16 @@ OANDA 5-second bid/ask candles (EURUSD 2010→)
 
 ## Status
 
-_Last updated: 2026-12-17 · `main` @ 3ec41b6_
+_Last updated: 2026-12-17 · `main` @ a5cac6a · 750 tests passing_
 
 | Phase | State |
 |---|---|
-| 0 · Data | Scaffold, in-session-only bar builder (D5), news schedule incl. all FOMC 2010–15 times, splits + open-once holdout guard, minute-of-day spread profile, FXCM/Dukascopy cross-check code **done**. Full 2010→now download + rebuild + QA report finishing. **Gate 0 next (user).** |
-| 3 · Validation harness | Trial log, purged walk-forward CV (O(n log n)), DSR/PBO/SPA, synthetic verification **done**. **Gate 3 approved.** |
-| 1 · Detectors | **All 13 work packages done**: framework (T1/T4/T5), chart viewer, sessions, level registry (owns its swing levels), swings, displacement, FVG, structure BOS/CHoCH, dealing range, EQH/EQL + sweeps, HTF alignment (T2), order blocks. Detector suite + evidence report in `reports/detectors/`. **Gate 1 next (user chart sign-off)** after the evidence rerun on rebuilt bars. |
-| 2 · Setups, labels, raw edge | Not started (needs Gate 0 / Gate 1). Note: swing sweeps dominate sweep counts; split by group. |
-| 4 · Models | Not started (needs Gate 2). Modal runner (P4.6) in progress. |
+| 0 · Data | **Done. Gate 0 approved.** OANDA S5 bid/ask 2010–2026 for 3 pairs, QA clean, FXCM cross-check median 0.0 pip, in-session bars filed by ts_close year. |
+| 3 · Validation harness | **Done. Gate 3 approved.** Purged walk-forward CV, trial log, DSR/PBO/SPA, synthetic verification. |
+| 1 · Detectors | **Done. Gate 1 approved.** 11 causal detectors; 5-reviewer adversarial audit found 0 look-ahead leaks; strengthened T1 (determinism + structural cuts + fork) passes 11/11 on rebuilt bars; evidence in `reports/detectors/`. |
+| 2 · Setups, labels, raw edge | Code merged (costs, backtester, setups, labels, baselines, experiments, premise, dev-data pipeline: 896 default setups 2010–2021). **Gate 2 pre-registered** (brain d-d3c6 + amendment d-0c31). Pre-flight fixes in progress, then the real dev-data runs. |
+| 4 · Models | Not started (needs Gate 2). |
+| Live track | L.1 streaming and L.2 risk/execution merged (practice smoke test passed); L.3 drift monitoring next. |
 | 5–7 · Holdout, practice, live | Not started. |
 
 Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain read Decisions`.
