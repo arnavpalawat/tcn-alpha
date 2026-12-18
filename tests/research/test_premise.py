@@ -32,11 +32,11 @@ def _ar1(rng, n, rho=0.9):
     return x
 
 
-def make_market(seed=0, *, days=420, bpd=24, stride=5, horizon=12, k=5, beta=0.0):
+def make_market(seed=0, *, days=420, bpd=24, stride=5, horizon=12, k=5, beta=0.0, start=START):
     """-> (bars, features, candidates). Label depends on concept c0 at known_at with strength `beta` (0 = no signal)."""
     rng = np.random.default_rng(seed)
     n = days * bpd
-    bars = random_bars(n, seed=seed, start=START + dt.timedelta(hours=1), minutes=60)
+    bars = random_bars(n, seed=seed, start=start + dt.timedelta(hours=1), minutes=60)
     ts = bars["ts_close"]
     cols = {f"c{j}": _ar1(rng, n) for j in range(k)}
     feats = pl.DataFrame({"ts_close": ts, **cols, "sess_kz_asia": rng.integers(0, 2, n).astype(float),
@@ -225,14 +225,30 @@ def test_censored_and_unlabelled_rows_are_dropped():
     assert out.height < c.height and out["ret_R"].null_count() == 0 and not out["censored"].any()
 
 
+def test_entry_beyond_barrier_rows_are_excluded_and_weekend_exits_are_kept():
+    _, _, c = make_market(seed=0)
+    reason = ["weekend" if i % 5 == 0 else ("entry_beyond_barrier" if i % 7 == 0 else "tp") for i in range(c.height)]
+    c2 = c.with_columns(exit_reason=pl.Series(reason)).with_columns(
+        ret_R=pl.when(pl.col("exit_reason") == "entry_beyond_barrier").then(None).otherwise(pl.col("ret_R")))
+    out = pm._clean_candidates(c2)
+    assert "entry_beyond_barrier" not in out["exit_reason"].to_list() and out["ret_R"].null_count() == 0
+    assert (out["exit_reason"] == "weekend").sum() == sum(r == "weekend" for r in reason)  # valid trades, label 0 / realized R
+    # excluded by reason even if a ret_R were present (censored=False rows)
+    c3 = c.with_columns(exit_reason=pl.Series(["entry_beyond_barrier"] * 3 + ["tp"] * (c.height - 3)))
+    assert pm._clean_candidates(c3).height == c.height - 3
+
+
 def test_deterministic_and_every_variant_is_logged(planted, tmp_path):
     res, log, (bars, f, c) = planted
     again = pm.run_premise_test(c, f, bars, config=CFG, log_path=tmp_path / "again.jsonl")
     assert again == res  # same seed, same everything
     recs = trials.read_trials(log_path=log)
-    assert {f'{r["params"]["head"]}/{r["params"]["variant"]}' for r in recs} == set(res["variants"])  # one trial per variant x head
-    assert len(recs) == len(res["variants"]) and {r["experiment"] for r in recs} == {"premise_test"}
-    assert trials.count_trials("premise_test", log_path=log) == len(res["variants"])
+    got = {f'{r["params"]["head"]}/{r["params"]["variant"]}' for r in recs}
+    assert got == (set(res["variants"]) - {"logit/placebo", "ridge/placebo"}) | {"logit/placebo_draw", "ridge/placebo_draw"}
+    n_draws = 2 * CFG.n_placebo  # EVERY placebo draw is its own trial, per head
+    assert sum(r["params"]["variant"] == "placebo_draw" for r in recs) == n_draws
+    assert len(recs) == (len(res["variants"]) - 2) + n_draws and {r["experiment"] for r in recs} == {"premise_test"}
+    assert trials.count_trials("premise_test", log_path=log) == len(recs) == res["rule1"]["n_trials"]
     assert all(r["folds"] == [x["index"] for x in res["folds"]] for r in recs)
     diff = pm.run_premise_test(c, f, bars, config=pm.PremiseConfig(**{**CFG.__dict__, "seed": 5}), log_path=tmp_path / "s5.jsonl")
     assert diff["variants"]["logit/placebo"] != res["variants"]["logit/placebo"]  # the placebo draw depends on the seed
