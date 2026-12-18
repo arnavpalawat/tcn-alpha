@@ -51,8 +51,11 @@ def bars_of(path, start=START):
     return make_bars([tuple(1.1 + x * 1e-4 for x in b) for b in path], start=start)
 
 
+NO_EVENTS = pl.DataFrame(schema={"ts": pl.Datetime("us", "UTC"), "event": pl.String, "scheduled": pl.Boolean})
+
+
 def suite(bars, htf=1, news=None):
-    r = run_inputs(bars, "M5", news)
+    r = run_inputs(bars, "M5", NO_EVENTS if news is None else news)  # empty calendar: block_news needs one
     r.features = r.features.with_columns(pl.lit(htf).cast(pl.Int64).alias(HTF))
     return r
 
@@ -445,3 +448,51 @@ def test_ob_touched_before_s3_still_needs_a_fresh_touch_after_s3(long_res):
     got = generate_setups_ex(b, "M5", SetupParams(**FAST), suite=r).candidates
     assert got.height == 1 and got["zone_type"][0] == "ob"
     assert got["s4_at"][0] > got["s3_at"][0] and got.equals(long_res.candidates)  # same S4 as the untouched case (09:45)
+
+
+# ----------------------------------------------------------------------------- news gate needs a calendar
+def test_block_news_without_calendar_raises():
+    b = bars_of(long_path())
+    r = run_inputs(b, "M5")  # no calendar -> no blackout column
+    r.features = r.features.with_columns(pl.lit(1).cast(pl.Int64).alias(HTF))
+    with pytest.raises(ValueError, match="news calendar"):
+        generate_setups_ex(b, "M5", SetupParams(**FAST), suite=r)
+    assert generate_setups_ex(b, "M5", SetupParams(**FAST, block_news=False), suite=r).candidates.height == 1
+
+
+# ----------------------------------------------------------------------------- require_htf (S0 off)
+def _ident(df):
+    return {(r["known_at"], r["direction"], r["s1_event_id"]) for r in df.iter_rows(named=True)}
+
+
+def test_require_htf_false_is_superset_and_key_compat():
+    b = bars_of(long_path())
+    on = _ident(run(long_path()).candidates)
+    assert on
+    for htf in (1, -1, 0):  # HTF state against / neutral: default drops it, S0-off keeps it
+        off = _ident(run(long_path(), htf=htf, require_htf=False).candidates)
+        assert on <= off
+    assert run(long_path(), htf=-1).candidates.height == 0
+    assert run(long_path(), htf=-1).funnel["s1_rejected:htf"] >= 1
+    assert run(long_path(), htf=-1, require_htf=False).candidates.height == 1
+    # default key unchanged by the new field; the flag distinguishes variants
+    assert SetupParams().trial_key() == SetupParams(require_htf=True).trial_key() != SetupParams(require_htf=False).trial_key()
+    assert SetupParams().as_dict()["require_htf"] is True
+    del b
+
+
+def test_require_htf_false_needs_no_htf_column():
+    b = bars_of(long_path())
+    r = run_inputs(b, "M5", NO_EVENTS)
+    r.features = r.features.drop([c for c in r.features.columns if c == HTF])
+    got = generate_setups_ex(b, "M5", SetupParams(**FAST, require_htf=False), suite=r)
+    assert got.candidates.height == 1
+
+
+def test_five_preregistered_variants_build():
+    b = bars_of(long_path())
+    r = suite(b)
+    for kw in ({}, {"min_rr": 1.0}, {"require_htf": False}, {"min_rr": 1.0, "require_htf": False},
+               {"s1_swing_scales": ("int", "ext"), "require_htf": False}):
+        res = generate_setups_ex(b, "M5", SetupParams(**{**FAST, **kw}), suite=r)
+        assert res.params.trial_key() and res.candidates.height >= 0

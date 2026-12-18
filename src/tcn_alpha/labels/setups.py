@@ -5,6 +5,9 @@ is emitted at S4.known_at (the decision bar close). Nothing after that bar is re
 
   S0  HTF structure state == bull (feature `htf_{htf}_{htf_scale}_state`, completed HTF bars only), read at S1.
       s0_at = the bar at which that state last changed to bull.
+      `require_htf=False` (pre-registered wider variants, d-0c31) skips S0: no HTF bias is required, so both
+      directions may qualify subject to the other stages. s0_at is then only the bar of the last HTF state change
+      (whatever the state), and the HTF feature column is not needed.
   S1  SSL breach (the sweep detector's `sweep_breach` event, at the breach bar). d-87cd: the resolved class
       (wick_sweep / failed_breakout / held) is a delayed target and is NEVER read; `s1_close_back=True` instead
       requires the breach bar itself to have closed back above the level (known at the breach bar).
@@ -23,6 +26,7 @@ is emitted at S4.known_at (the decision bar close). Nothing after that bar is re
       the setup; it keeps waiting until W2.
   SL  beyond the S1 sweep extreme (lowest mid low S1..S2) and/or the zone far edge (`sl_mode`), minus a buffer.
   TP  nearest opposing registry/EQ level that is unswept at S4 and known at S4 (`tp_groups`).
+  News gate: `block_news=True` requires a news calendar (ValueError otherwise; no silent "no blackout").
   entry_ref = mid close at S4 (geometry on mid; executable prices belong to the label step, d-e3d1).
 
 Warm-up: rows whose S4 falls inside the first `warmup_days` of the input are flagged `warmup` (HTF features need
@@ -64,6 +68,7 @@ class SetupParams:
     s3_wait_bars: int = 1  # bars after S2 before the zone is fixed (late FVG completion)
     htf: str = "H1"
     htf_scale: str = "int"
+    require_htf: bool = True  # False skips S0 (no HTF bias filter); True = behaviour as before
     s1_groups: tuple[str, ...] | None = None  # None = every non-placebo group
     s1_swing_scales: tuple[str, ...] = ("ext",)  # swing-group sweeps: only these swing scales qualify
     s1_min_pen_atr: float = 0.0  # significance: penetration (ATR[t-1] units) at the breach bar
@@ -99,7 +104,10 @@ class SetupParams:
         return json.loads(json.dumps(dataclasses.asdict(self)))
 
     def trial_key(self) -> str:
-        return hashlib.sha1(json.dumps(self.as_dict(), sort_keys=True).encode()).hexdigest()[:12]
+        d = self.as_dict()
+        if d["require_htf"]:  # default omitted so keys of pre-existing (HTF-on) trials stay identical
+            del d["require_htf"]
+        return hashlib.sha1(json.dumps(d, sort_keys=True).encode()).hexdigest()[:12]
 
 
 @dataclass
@@ -200,10 +208,14 @@ class _Gen:
         f = res.features
         assert f["ts_close"].to_list() == self.ts, "features must be row-aligned with bars"
         n = len(self.ts)
-        self.htf = f[f"htf_{p.htf}_{p.htf_scale}_state"].to_list()
+        hcol = f"htf_{p.htf}_{p.htf_scale}_state"
+        self.htf = f[hcol].to_list() if (p.require_htf or hcol in f.columns) else [None] * n
         kzc = {k: f[f"sess_kz_{k}"].to_list() for k in KZ_NAMES}
         self.kz = [next((k for k in KZ_NAMES if kzc[k][i] == 1), None) for i in range(n)]
         zeros = [0] * n
+        if p.block_news and "sess_news_in_blackout" not in f.columns:
+            raise ValueError("block_news=True but the suite carries no news calendar (pass news_events to run_inputs "
+                             "/ generate_setups_ex, or set block_news=False)")
         self.blackout = f["sess_news_in_blackout"].to_list() if "sess_news_in_blackout" in f.columns else zeros
         self.rollover = f["sess_in_rollover"].to_list()
         self.lv: dict[str, _Lvl] = {}
@@ -303,7 +315,7 @@ class _Gen:
                 why = "penetration"
             elif p.s1_close_back and a["close_beyond"]:
                 why = "no_close_back"
-            elif self.htf[i] != d:
+            elif p.require_htf and self.htf[i] != d:
                 why = "htf"
             self.funnel[f"s1:{g}"] += 1
             if why:
