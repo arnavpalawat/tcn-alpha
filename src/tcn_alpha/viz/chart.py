@@ -17,7 +17,7 @@ import plotly.graph_objects as go
 import polars as pl
 from plotly.subplots import make_subplots
 
-from tcn_alpha.viz.events import LEVEL_TYPES, Item, parse_events, to_utc
+from tcn_alpha.viz.events import LEVEL_TYPES, Item, end_key, parse_events, to_utc
 from tcn_alpha.viz.sessions import Window, intervals
 
 COLORS = {1: "#1f77b4", -1: "#e8590c", 0: "#6b7280"}  # blue = bullish (+1), orange = bearish (-1)
@@ -35,7 +35,11 @@ def _hover(it: Item) -> str:
         rows.append(f"zone {it.bottom:.5f} - {it.top:.5f}")
     else:
         rows.append(f"price {it.price:.5f}")
-    if it.ended_at:
+    if it.born_ended:
+        what = "invalidated" if end_key(it.state) == "invalidated_at" else "ended"
+        rows.append(f"<b>born {what}</b>: already {what} at {it.ended_at:%Y-%m-%d %H:%M} UTC "
+                    f"when it became knowable (replayed to known_at)")
+    elif it.ended_at:
         rows.append(f"ended_at {it.ended_at:%Y-%m-%d %H:%M} UTC")
     rows += [f"{k}: {v}" for k, v in {**it.attrs, **{f"state.{k}": v for k, v in it.state.items()}}.items()]
     return "<br>".join(rows)
@@ -123,6 +127,13 @@ def _draw_events(fig: go.Figure, items: list[Item], tf: str, t0: dt.datetime, t1
         col, hover = COLORS[it.direction], _hover(it)
         x0 = max(it.known_at, t0)  # a level/zone known before the window is clipped at the left edge only
         ref = it.price if it.kind != "zone" else (it.top + it.bottom) / 2
+        if it.born_ended:  # dead on arrival: drawn anchor_at -> end, dashed + grey (never extends past end)
+            x0b = max(it.anchor_at, t0)
+            fig.add_trace(go.Scatter(x=[x0b, end, end, x0b, x0b], y=[it.bottom, it.bottom, it.top, it.top, it.bottom],
+                                     mode="lines", fill="toself", fillcolor="rgba(156,163,175,0.12)", hoveron="fills",
+                                     text=hover, hoverinfo="text", line={"width": 1, "color": "#9ca3af", "dash": "dash"},
+                                     **legend), row=1, col=1)
+            continue
         if show_anchor and it.anchor_at < it.known_at:
             fig.add_trace(go.Scatter(x=[it.anchor_at, it.known_at], y=[ref, ref], mode="lines+markers",
                                      line={"width": 1, "dash": "dot", "color": col}, opacity=0.35,
