@@ -59,7 +59,7 @@ OANDA 5-second bid/ask candles (EURUSD 2010→)
 
 ## Status
 
-_Last updated: 2026-12-17 · `main` @ a5cac6a · 750 tests passing_
+_Last updated: 2026-12-18 · `main` @ f811aec + L.3 · 842 tests passing (P4.6 not merged)_
 
 | Phase | State |
 |---|---|
@@ -68,7 +68,7 @@ _Last updated: 2026-12-17 · `main` @ a5cac6a · 750 tests passing_
 | 1 · Detectors | **Done. Gate 1 approved.** 11 causal detectors; 5-reviewer adversarial audit found 0 look-ahead leaks; strengthened T1 (determinism + structural cuts + fork) passes 11/11 on rebuilt bars; evidence in `reports/detectors/`. |
 | 2 · Setups, labels, raw edge | Code merged (costs, backtester, setups, labels, baselines, experiments, premise, dev-data pipeline: 896 default setups 2010–2021). **Gate 2 pre-registered** (brain d-d3c6 + amendment d-0c31). Pre-flight fixes in progress, then the real dev-data runs. |
 | 4 · Models | Not started (needs Gate 2). |
-| Live track | L.1 streaming and L.2 risk/execution merged (practice smoke test passed); L.3 drift monitoring next. |
+| Live track | L.1 streaming, L.2 risk/execution and L.3 drift monitoring (fill slippage, signal agreement, broker reconciliation, daily report) merged. Practice run (P6.1) waits on Gate 5. |
 | 5–7 · Holdout, practice, live | Not started. |
 
 Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain read Decisions`.
