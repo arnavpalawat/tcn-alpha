@@ -25,6 +25,7 @@ Gate 2 amendment d-0c31 additions
                  (all keys, horizons and metrics of that experiment are the family). `n_boot` defaults to 20000 (final runs).
   S3 strata    : sweep real-vs-placebo is stratified by sweep session x depth (placebo reweighted to the real stratum mix);
                  the round-number placebo grid has the SAME line spacing as the real families (equal visit rate).
+The P2.6 time / volatility pivot experiment lives in `tcn_alpha.research.time_vol`.
 """
 
 from __future__ import annotations
@@ -737,6 +738,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     res = run_all(bars, events, updates, cost, horizons=tuple(a.horizons), n_boot=a.n_boot, seed=a.seed, log_path=log_path)
     for path in write_reports(res, a.out):
         print(path)
+    from tcn_alpha.data import news
+    from tcn_alpha.research import time_vol
+    tv = time_vol.time_vol_experiment(bars, news.load_events(), cost, n_boot=a.n_boot, seed=a.seed, log_path=log_path)
+    (a.out / "time_vol.md").write_text(time_vol.render_markdown(tv))
+    print(a.out / "time_vol.md")
     return 0
 
 
