@@ -51,8 +51,11 @@ def bars_of(path, start=START):
     return make_bars([tuple(1.1 + x * 1e-4 for x in b) for b in path], start=start)
 
 
+NO_EVENTS = pl.DataFrame(schema={"ts": pl.Datetime("us", "UTC"), "event": pl.String, "scheduled": pl.Boolean})
+
+
 def suite(bars, htf=1, news=None):
-    r = run_inputs(bars, "M5", news)
+    r = run_inputs(bars, "M5", NO_EVENTS if news is None else news)  # empty calendar: block_news needs one
     r.features = r.features.with_columns(pl.lit(htf).cast(pl.Int64).alias(HTF))
     return r
 
@@ -445,3 +448,13 @@ def test_ob_touched_before_s3_still_needs_a_fresh_touch_after_s3(long_res):
     got = generate_setups_ex(b, "M5", SetupParams(**FAST), suite=r).candidates
     assert got.height == 1 and got["zone_type"][0] == "ob"
     assert got["s4_at"][0] > got["s3_at"][0] and got.equals(long_res.candidates)  # same S4 as the untouched case (09:45)
+
+
+# ----------------------------------------------------------------------------- news gate needs a calendar
+def test_block_news_without_calendar_raises():
+    b = bars_of(long_path())
+    r = run_inputs(b, "M5")  # no calendar -> no blackout column
+    r.features = r.features.with_columns(pl.lit(1).cast(pl.Int64).alias(HTF))
+    with pytest.raises(ValueError, match="news calendar"):
+        generate_setups_ex(b, "M5", SetupParams(**FAST), suite=r)
+    assert generate_setups_ex(b, "M5", SetupParams(**FAST, block_news=False), suite=r).candidates.height == 1

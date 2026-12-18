@@ -23,6 +23,7 @@ is emitted at S4.known_at (the decision bar close). Nothing after that bar is re
       the setup; it keeps waiting until W2.
   SL  beyond the S1 sweep extreme (lowest mid low S1..S2) and/or the zone far edge (`sl_mode`), minus a buffer.
   TP  nearest opposing registry/EQ level that is unswept at S4 and known at S4 (`tp_groups`).
+  News gate: `block_news=True` requires a news calendar (ValueError otherwise; no silent "no blackout").
   entry_ref = mid close at S4 (geometry on mid; executable prices belong to the label step, d-e3d1).
 
 Warm-up: rows whose S4 falls inside the first `warmup_days` of the input are flagged `warmup` (HTF features need
@@ -204,6 +205,9 @@ class _Gen:
         kzc = {k: f[f"sess_kz_{k}"].to_list() for k in KZ_NAMES}
         self.kz = [next((k for k in KZ_NAMES if kzc[k][i] == 1), None) for i in range(n)]
         zeros = [0] * n
+        if p.block_news and "sess_news_in_blackout" not in f.columns:
+            raise ValueError("block_news=True but the suite carries no news calendar (pass news_events to run_inputs "
+                             "/ generate_setups_ex, or set block_news=False)")
         self.blackout = f["sess_news_in_blackout"].to_list() if "sess_news_in_blackout" in f.columns else zeros
         self.rollover = f["sess_in_rollover"].to_list()
         self.lv: dict[str, _Lvl] = {}
