@@ -59,15 +59,15 @@ OANDA 5-second bid/ask candles (EURUSD 2010→)
 
 ## Status
 
-_Last updated: 2026-12-18 · `main` @ f811aec + L.3 · 842 tests passing (P4.6 not merged)_
+_Last updated: 2026-12-18 · `main` after the G2 run, Phase 4 prep and P4.6 · 924 tests passing, 4 skipped_
 
 | Phase | State |
 |---|---|
 | 0 · Data | **Done. Gate 0 approved.** OANDA S5 bid/ask 2010–2026 for 3 pairs, QA clean, FXCM cross-check median 0.0 pip, in-session bars filed by ts_close year. |
 | 3 · Validation harness | **Done. Gate 3 approved.** Purged walk-forward CV, trial log, DSR/PBO/SPA, synthetic verification. |
 | 1 · Detectors | **Done. Gate 1 approved.** 11 causal detectors; 5-reviewer adversarial audit found 0 look-ahead leaks; strengthened T1 (determinism + structural cuts + fork) passes 11/11 on rebuilt bars; evidence in `reports/detectors/`. |
-| 2 · Setups, labels, raw edge | Code merged (costs, backtester, setups, labels, baselines, experiments, premise, dev-data pipeline: 896 default setups 2010–2021). **Gate 2 pre-registered** (brain d-d3c6 + amendment d-0c31). Pre-flight fixes in progress, then the real dev-data runs. |
-| 4 · Models | Not started (needs Gate 2). |
+| 2 · Setups, labels, raw edge | **Real dev-data run done (2010–2021, 813 trials): verdict UNMAPPED, awaiting the user's Gate 2 decision.** Rule 1 (concepts beat placebo features) FAIL, rule 2 (setups beat random entries) FAIL, rules 3–5 (zones beat random zones, PBO 0.05, same sign across 2013) PASS; pivot FAIL (14/20 volatility buckets survive, 0/2 directional tests). Every variant loses 0.16–0.20 R/trade after costs. Report: `reports/g2/README.md`. |
+| 4 · Models | Code merged, tested on synthetic data only: dataset builder, logistic/LightGBM baselines (LightGBM not installed yet; after G2), concept-bottleneck TCN, same-size unconstrained net, ensemble/calibration/sizing (P4.1–P4.5 prep), Modal runner (P4.6). **No real-data fits until the user decides Gate 2.** |
 | Live track | L.1 streaming, L.2 risk/execution and L.3 drift monitoring (fill slippage, signal agreement, broker reconciliation, daily report) merged. Practice run (P6.1) waits on Gate 5. |
 | 5–7 · Holdout, practice, live | Not started. |
 
@@ -81,6 +81,9 @@ Live per-work-package status: `scripts/brain wp list`. Decisions: `scripts/brain
 | `src/tcn_alpha/smc/` | Detector framework (`core.py`, `testing.py`) and the causal detectors |
 | `src/tcn_alpha/validation/` | Trial log, purged walk-forward CV, DSR/PBO/SPA, synthetic harness checks |
 | `src/tcn_alpha/viz/` | Chart viewer: bars plus detector events, drawn at `known_at` |
+| `src/tcn_alpha/research/` | Dev-data pipeline, baselines, experiments, premise test, Gate 2 runner (`g2.py`) |
+| `src/tcn_alpha/models/` | Phase 4 models: dataset contract, logit/LightGBM, concept-bottleneck TCN, ensemble, sizing |
+| `src/tcn_alpha/infra/` | Modal runner for parallel walk-forward jobs |
 | `docs/PLAN.md` | Master plan: architecture, model, anti-overfitting stack, phases |
 | `docs/smc-spec.md` | Detector spec: causal rules, parameters, settled user decisions |
 | `docs/ROADMAP.md`, `docs/roadmap.toml` | Work packages, dependencies, gates |
