@@ -301,3 +301,54 @@ def test_token_not_in_repr_or_exceptions():
 
 def test_default_transport_uses_certifi_context():
     assert execution._SSL_CONTEXT is not None
+
+
+# ---- reconciliation (L.3: state drift) --------------------------------------------------------------
+
+def pending_payload(*orders):
+    return {"orders": list(orders), "lastTransactionID": "100"}
+
+
+LIMIT = {"id": "301", "type": "LIMIT", "instrument": "EUR_USD", "units": "-1000", "price": "1.12000",
+         "createTime": "1767607000.000000000", "clientExtensions": {"id": "tcn-abc", "tag": "s3"},
+         "stopLossOnFill": {"price": "1.12500"}}
+TRADE_SL = {"id": "302", "type": "STOP_LOSS", "tradeID": "55", "price": "1.09000"}  # attached to a trade: not an entry
+OTHER = dict(LIMIT, id="303", instrument="USD_JPY", clientExtensions={"id": "tcn-jpy"})
+
+
+def test_reconcile_restores_pending_orders_after_restart():
+    b, t = make()
+    t.add("GET", "/pendingOrders", payload=pending_payload(LIMIT, TRADE_SL, OTHER))
+    rec = b.reconcile()
+    assert not rec.ok and rec.venue_only_pending == ("tcn-abc",) and not rec.venue_only_trades
+    assert b.pending_orders() == []  # report only, no resync
+    b.reconcile(resync=True)
+    (o,) = b.pending_orders()
+    assert (o.id, o.side, o.units, o.type, o.price, o.sl, o.tag) == ("tcn-abc", -1, 1000.0, "limit", 1.12, 1.125, "s3")
+    assert b.reconcile().ok
+    with pytest.raises(ExecutionError, match="already exists"):  # the restored pending entry blocks a second entry
+        b.submit(Order(side=1, units=1000))
+
+
+def test_reconcile_detects_manual_close_and_resync_unblocks_entries():
+    b, t = make()
+    t.add("GET", "/pendingOrders", payload=pending_payload())
+    t.add("POST", "/orders", status=201, payload=entry_response())
+    b.submit(Order(side=1, units=1000, sl=1.09, tp=1.11))
+    rec = b.reconcile()  # venue openTrades still empty: the trade was closed outside this process
+    assert rec.local_only_trades == ("55",) and not rec.ok
+    b.reconcile(resync=True)
+    assert b.reconcile().ok
+    t.add("POST", "/orders", status=201, payload=entry_response(trade="56"))
+    b.submit(Order(side=1, units=1000))  # no longer refused
+
+
+def test_reconcile_flags_unit_mismatch():
+    venue = [{"id": "55", "instrument": "EUR_USD", "currentUnits": "1000", "price": "1.10000",
+              "openTime": "1767607000.000000000", "clientExtensions": {"id": "tcn-1"}}]
+    b, t = make(open_trades=venue)
+    t.add("GET", "/pendingOrders", payload=pending_payload())
+    b._ensure_init()
+    b._open["55"] = (1, 600.0)  # e.g. a partial close the process missed
+    rec = b.reconcile()
+    assert rec.unit_mismatches == ("55",) and not rec.ok

@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from tcn_alpha.backtest.broker import Account, Fill, FillCallback, Order, Position
 from tcn_alpha.config import OandaSettings
@@ -83,6 +83,22 @@ def _exit_reason(oanda_reason: str) -> str:
     if oanda_reason == "TAKE_PROFIT_ORDER":
         return "take_profit"
     return "close"  # MARKET_ORDER_TRADE_CLOSE, closeouts, anything else that reduces a trade
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    """Local vs venue state for one instrument. `ok` only if identical."""
+
+    local_only_trades: tuple[str, ...] = ()
+    venue_only_trades: tuple[str, ...] = ()
+    unit_mismatches: tuple[str, ...] = ()
+    local_only_pending: tuple[str, ...] = ()
+    venue_only_pending: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not (self.local_only_trades or self.venue_only_trades or self.unit_mismatches
+                    or self.local_only_pending or self.venue_only_pending)
 
 
 class OandaBroker:
@@ -180,6 +196,44 @@ class OandaBroker:
             self._open = {p.id: (p.side, p.units) for p in self._fetch_positions()}
             self._last_tx = last
             self._init_done = True
+
+    def _fetch_pending(self) -> list[Order]:
+        """Pending ENTRY orders at OANDA for this instrument (trade-attached SL/TP orders are excluded)."""
+        _, data = self._request("GET", self._acct("/pendingOrders"))
+        out = []
+        for o in data.get("orders", []):
+            if o.get("instrument") != self.instrument or o.get("type") not in ("LIMIT", "STOP", "MARKET_IF_TOUCHED"):
+                continue
+            ext = o.get("clientExtensions") or {}
+            units = float(o["units"])
+            sl = (o.get("stopLossOnFill") or {}).get("price")
+            tp = (o.get("takeProfitOnFill") or {}).get("price")
+            out.append(Order(side=_sign(units), units=abs(units), type="limit" if o["type"] == "LIMIT" else "stop",
+                             price=float(o["price"]), sl=float(sl) if sl is not None else None,
+                             tp=float(tp) if tp is not None else None, tag=str(ext.get("tag", "")),
+                             id=str(ext.get("id") or o["id"]), ts=parse_unix(o["createTime"]) if o.get("createTime") else None))
+        return out
+
+    def reconcile(self, resync: bool = False) -> "Reconciliation":
+        """Compare local state with OANDA. Differences mean something happened outside this process
+        (manual close in the UI, a restart, an order whose response was lost). With resync=True the
+        venue's state is adopted (call at startup: restores pending orders after a restart)."""
+        self._ensure_init()
+        venue_trades = {p.id: (p.side, p.units) for p in self._fetch_positions()}
+        venue_pending = {o.id: o for o in self._fetch_pending()}
+        with self._lock:
+            local_trades, local_pending = dict(self._open), dict(self._pending)
+            rec = Reconciliation(
+                local_only_trades=tuple(sorted(set(local_trades) - set(venue_trades))),
+                venue_only_trades=tuple(sorted(set(venue_trades) - set(local_trades))),
+                unit_mismatches=tuple(sorted(t for t in set(local_trades) & set(venue_trades) if local_trades[t] != venue_trades[t])),
+                local_only_pending=tuple(sorted(set(local_pending) - set(venue_pending))),
+                venue_only_pending=tuple(sorted(set(venue_pending) - set(local_pending))),
+            )
+            if resync:
+                self._open = venue_trades
+                self._pending = {oid: local_pending.get(oid, o) for oid, o in venue_pending.items()}
+        return rec
 
     def _fetch_positions(self) -> list[Position]:
         _, data = self._request("GET", self._acct("/openTrades"))
