@@ -14,7 +14,7 @@ import polars as pl
 import pytest
 
 from tcn_alpha.data import bars, candles, splits, spreads
-from tcn_alpha.labels.setups import run_inputs as real_run_inputs
+from tcn_alpha.labels.setups import SetupParams, run_inputs as real_run_inputs
 from tcn_alpha.research import pipeline
 
 UTC = dt.timezone.utc
@@ -95,12 +95,13 @@ def stub_htf(monkeypatch):
 
 
 H = 576  # 48 h of M5 bars
+D = ("default",)
 
 
 def test_candidate_only_from_its_own_year_and_label_crosses_the_year(world, stub_htf, tmp_path):
-    m14 = pipeline.build_year(2014, horizon=H, out_dir=tmp_path)
-    c = pl.read_parquet(tmp_path / "y2014" / "candidates.parquet")
-    lab = pl.read_parquet(tmp_path / "y2014" / "labeled.parquet")
+    m14 = pipeline.build_year(2014, variants=D, horizon=H, out_dir=tmp_path)["default"]
+    c = pl.read_parquet(tmp_path / "default" / "y2014" / "candidates.parquet")
+    lab = pl.read_parquet(tmp_path / "default" / "y2014" / "labeled.parquet")
     assert c.height == 1 and m14["counts"]["candidates_generated"] == 1 and c["direction"][0] == 1
     assert dt.datetime(2014, 12, 30, tzinfo=UTC) <= c["known_at"][0] < dt.datetime(2014, 12, 31, tzinfo=UTC)
     assert lab.height == 1 and lab.select(c.columns).equals(c)
@@ -108,14 +109,14 @@ def test_candidate_only_from_its_own_year_and_label_crosses_the_year(world, stub
     assert r["exit_reason"] == "time" and r["label"] == 0 and not r["censored"]
     assert r["t1"] >= dt.datetime(2015, 1, 1, tzinfo=UTC) > r["known_at"]  # resolved with next year's bars
     # 2015 sees the same candidate in its warm-up context but must not own it
-    m15 = pipeline.build_year(2015, horizon=H, out_dir=tmp_path)
+    m15 = pipeline.build_year(2015, variants=D, horizon=H, out_dir=tmp_path)["default"]
     assert m15["counts"]["candidates_generated"] == 1 and m15["counts"]["candidates"] == 0
-    assert pl.read_parquet(tmp_path / "y2015" / "candidates.parquet").height == 0
+    assert pl.read_parquet(tmp_path / "default" / "y2015" / "candidates.parquet").height == 0
 
 
 def test_label_never_reads_past_the_development_end(world, stub_htf, tmp_path):
-    m = pipeline.build_year(2021, horizon=1000, out_dir=tmp_path)  # 2022 bars exist on disk; they must not be loaded
-    r = pl.read_parquet(tmp_path / "y2021" / "labeled.parquet").row(0, named=True)
+    m = pipeline.build_year(2021, variants=D, horizon=1000, out_dir=tmp_path, weekend_exit=False)["default"]  # 2022 bars exist on disk; they must not be loaded
+    r = pl.read_parquet(tmp_path / "default" / "y2021" / "labeled.parquet").row(0, named=True)
     assert m["counts"]["candidates"] == 1 and r["censored"] and r["exit_reason"] == "censored_data_end"
     assert r["t1"] < splits.SPLIT.dev_end and m["max_t1"] < splits.SPLIT.dev_end.isoformat()
     assert m["label_bars_to"] == splits.SPLIT.dev_end.isoformat()
@@ -124,30 +125,96 @@ def test_label_never_reads_past_the_development_end(world, stub_htf, tmp_path):
 def test_refuses_non_development_years(world, tmp_path):
     for y in (2022, 2009, 2024):
         with pytest.raises(splits.HoldoutViolation):
-            pipeline.build_year(y, out_dir=tmp_path)
+            pipeline.build_year(y, variants=D, out_dir=tmp_path)
     with pytest.raises(splits.HoldoutViolation):
-        pipeline.build_all([2021, 2022], 1, run_id="x")
-    assert not (tmp_path / "y2022").exists()
+        pipeline.build_all([2021, 2022], 1, run_id="x", variants=D)
+    assert not (tmp_path / "default" / "y2022").exists()
 
 
 def test_two_runs_are_byte_identical_and_manifest_matches(world, stub_htf):
-    ms = [pipeline.build_all([2014, 2015], 1, run_id=f"det{i}", horizon=H) for i in (0, 1)]
-    assert ms[0]["files"] == ms[1]["files"]
-    assert {y: v["sha256"] for y, v in ms[0]["per_year"].items()} == {y: v["sha256"] for y, v in ms[1]["per_year"].items()}
+    ms = [pipeline.build_all([2014, 2015], 1, run_id=f"det{i}", variants=D, horizon=H) for i in (0, 1)]
+    v0, v1 = ms[0]["variants"]["default"], ms[1]["variants"]["default"]
+    assert v0["files"] == v1["files"] and v0["trial_key"] == v1["trial_key"]
+    assert {y: v["sha256"] for y, v in v0["per_year"].items()} == {y: v["sha256"] for y, v in v1["per_year"].items()}
     d = pipeline.default_out_dir("det0")
-    assert pipeline.file_sha256(d / "labeled_all.parquet") == ms[0]["files"]["labeled_all.parquet"]
-    assert pl.read_parquet(d / "candidates_all.parquet").height == 1 and pl.read_parquet(d / "labeled_all.parquet").height == 1
-    meta = json.loads((d / "y2014" / "meta.json").read_text())
-    assert meta["label"]["horizon"] == H and meta["setup_params"]["warmup_days"] == 45 and meta["git_sha"]
+    assert pipeline.file_sha256(d / "default" / "labeled_all.parquet") == v0["files"]["labeled_all.parquet"]
+    assert pl.read_parquet(d / "default" / "candidates_all.parquet").height == 1 and pl.read_parquet(d / "default" / "labeled_all.parquet").height == 1
+    meta = json.loads((d / "default" / "y2014" / "meta.json").read_text())
+    assert meta["label"]["horizon"] == H and meta["label"]["weekend_exit"] is True and meta["setup_params"]["warmup_days"] == 45 and meta["git_sha"] and meta["variant"] == "default"
 
 
 def test_process_pool_builds_years_and_concatenates(world, tmp_path):
-    m = pipeline.build_all([2015, 2014], 2, run_id="pool", horizon=H)  # unstubbed: HTF warm-up absent -> no candidates
+    m = pipeline.build_all([2015, 2014], 2, run_id="pool", variants=D, horizon=H)  # unstubbed: HTF warm-up absent -> no candidates
     d = pipeline.default_out_dir("pool")
-    assert m["years"] == [2014, 2015] and m["workers"] == 2 and set(m["per_year"]) == {2014, 2015}
-    lab = pl.read_parquet(d / "labeled_all.parquet")
+    assert m["years"] == [2014, 2015] and m["workers"] == 2 and set(m["variants"]["default"]["per_year"]) == {2014, 2015}
+    lab = pl.read_parquet(d / "default" / "labeled_all.parquet")
     assert lab.height == 0 and "label" in lab.columns and "candidate_id" in lab.columns
-    assert json.loads((d / "manifest.json").read_text())["files"] == m["files"]
+    assert json.loads((d / "manifest.json").read_text())["variants"]["default"]["files"] == m["variants"]["default"]["files"]
+
+
+def test_registry_is_exactly_the_preregistered_set_and_frozen():
+    assert dict(pipeline.VARIANTS) == {
+        "default": {}, "rr1": {"min_rr": 1.0}, "nohtf": {"require_htf": False},
+        "rr1_nohtf": {"min_rr": 1.0, "require_htf": False}, "wide": {"s1_swing_scales": ("int", "ext"), "require_htf": False}}
+    with pytest.raises(TypeError):
+        pipeline.VARIANTS["x"] = {}
+    with pytest.raises(TypeError):
+        pipeline.VARIANTS["rr1"]["min_rr"] = 0.0
+    assert pipeline.make_params("rr1").min_rr == 1.0 and pipeline.make_params("default").warmup_days == 45
+
+
+def test_missing_field_and_unknown_variant_fail_loudly(monkeypatch):
+    monkeypatch.setattr(pipeline, "VARIANTS", {"ghost": {"no_such_field": 1}, "default": {}})
+    with pytest.raises(ValueError, match=r"no_such_field.*d-d3c6\+d-0c31|d-d3c6\+d-0c31.*no_such_field"):
+        pipeline.make_params("ghost")
+    with pytest.raises(ValueError, match="no_such_field"):  # build_all fails before creating any year work
+        pipeline.build_all([2014], 1, run_id="never", variants=("default", "ghost"))
+    with pytest.raises(KeyError, match="unknown variant"):
+        pipeline.make_params("nope")
+    assert not pipeline.default_out_dir("never").exists() or not any(pipeline.default_out_dir("never").iterdir())
+
+
+def test_variants_share_one_suite_and_are_isolated(world, stub_htf, monkeypatch):
+    calls = []
+    inner = pipeline.run_inputs
+    monkeypatch.setattr(pipeline, "run_inputs", lambda *a, **k: calls.append(1) or inner(*a, **k))
+    monkeypatch.setattr(pipeline, "VARIANTS", {"default": {}, "rr1": {"min_rr": 1.0}, "rr_huge": {"min_rr": 1e6}, "wide2": {"s1_swing_scales": ("int", "ext")}})
+    m = pipeline.build_all([2014], 1, run_id="iso", horizon=H)
+    assert len(calls) == 1  # one suite per year for 4 variants
+    d, v = pipeline.default_out_dir("iso"), m["variants"]
+    ids = {k: set(pl.read_parquet(d / k / "candidates_all.parquet")["candidate_id"]) for k in v}
+    assert len(ids["default"]) == 1 and ids["rr1"] <= ids["default"] and ids["rr_huge"] == set() <= ids["rr1"]
+    assert ids["wide2"] >= ids["default"]  # wider swing scales only admit more sweeps here
+    assert v["rr_huge"]["counts"]["blocked"] == 1 and v["default"]["counts"]["blocked"] == 0
+    assert v["default"]["trial_key"] != v["rr1"]["trial_key"] and len({x["trial_key"] for x in v.values()}) == 4
+    solo = pipeline.build_all([2014], 1, run_id="iso-solo", variants=D, horizon=H)  # sharing the suite changes nothing
+    assert solo["variants"]["default"]["per_year"][2014]["sha256"] == v["default"]["per_year"][2014]["sha256"]
+
+
+def test_manifest_is_complete(world, stub_htf, monkeypatch):
+    monkeypatch.setattr(pipeline, "VARIANTS", {"default": {}, "rr1": {"min_rr": 1.0}})
+    m = pipeline.build_all([2014, 2015], 1, run_id="man", horizon=H)
+    d = pipeline.default_out_dir("man")
+    assert json.loads(json.dumps(m)) == json.loads((d / "manifest.json").read_text()) and set(m["variants"]) == {"default", "rr1"}
+    for k, v in m["variants"].items():
+        assert v["overrides"] == dict(pipeline.VARIANTS[k]) and v["trial_key"] == pipeline.make_params(k).trial_key()
+        assert v["setup_params"] == pipeline.make_params(k).as_dict() and set(v["counts"]) >= {"candidates", "labeled", "censored", "blocked"}
+        for n, sha in v["files"].items():
+            assert pipeline.file_sha256(d / k / n) == sha
+        for y, py in v["per_year"].items():  # in-memory keys are ints
+            assert set(py["sha256"]) == {"candidates.parquet", "labeled.parquet"}
+            assert pipeline.file_sha256(d / k / f"y{y}" / "labeled.parquet") == py["sha256"]["labeled.parquet"]
+            assert (d / k / f"y{y}" / "meta.json").exists()
+
+
+@pytest.mark.skipif(not hasattr(SetupParams, "require_htf") and "require_htf" not in getattr(SetupParams, "__dataclass_fields__", {}),
+                    reason="SetupParams.require_htf not landed yet (other team, d-0c31)")
+def test_htf_off_variants_build_and_superset_default(world, monkeypatch):  # unstubbed: HTF warm-up absent, so only nohtf can emit
+    m = pipeline.build_all([2014], 1, run_id="allfive", horizon=H)
+    d = pipeline.default_out_dir("allfive")
+    assert set(m["variants"]) == set(pipeline.VARIANTS)
+    ids = {k: set(pl.read_parquet(d / k / "candidates_all.parquet")["candidate_id"]) for k in m["variants"]}
+    assert ids["default"] <= ids["nohtf"] and ids["rr1"] <= ids["default"] and ids["rr1_nohtf"] <= ids["nohtf"]
 
 
 def test_parse_years_and_workers():
