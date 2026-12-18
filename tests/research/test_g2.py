@@ -61,7 +61,8 @@ def make_run(tmp_path, *, r1=True, r2=True, r3=True, r4=True, pivot=(True, True)
     (res / "p2_7" / "default.json").write_text(json.dumps({"verdict": {"rule1_pass": r1, "rule1": {"heads": [head]}}}))
     row = lambda s: {"bucket": "kz_ny_am", "survives": s, "ratio_exec": 2.0 if s else 0.5}  # noqa: E731
     (res / "p2_6" / "time_vol.json").write_text(json.dumps({"buckets": [row(pivot[0])], "directional": [row(pivot[1])]}))
-    (res / "run_info.json").write_text(json.dumps({"complete": complete}))
+    (res / "run_info.json").write_text(json.dumps({"complete": complete, "log_path": str(log),
+                                                   "n_trials": trials.count_trials(log_path=log, strict=True)}))
     return rd
 
 
@@ -169,7 +170,36 @@ def test_render_has_every_rule_and_decision(tmp_path):
 
 def _manifest(rd, variants=None):
     rd.mkdir(parents=True, exist_ok=True)
-    (rd / "manifest.json").write_text(json.dumps({"variants": {v: {} for v in (variants or NAMES)}}))
+    (rd / "manifest.json").write_text(json.dumps({"variants": {v: {} for v in (variants or NAMES)},
+                                                  "years": list(g2.DEV_YEARS)}))
+
+
+def test_run_all_refuses_stale_results(tmp_path):
+    rd = tmp_path / "r"
+    _manifest(rd)
+    (rd / "results" / "p2_7").mkdir(parents=True)
+    (rd / "results" / "p2_7" / "default.json").write_text("{}")  # e.g. left over from a rehearsal
+    with pytest.raises(FileExistsError, match="not empty"):
+        g2.run_all(rd)
+
+
+def test_run_all_refuses_non_dev_years(tmp_path):
+    rd = tmp_path / "r"
+    rd.mkdir()
+    (rd / "manifest.json").write_text(json.dumps({"variants": {v: {} for v in NAMES}, "years": [2010, 2011]}))
+    with pytest.raises(ValueError, match="development years"):
+        g2.run_all(rd)
+
+
+def test_aggregate_refuses_log_that_does_not_match_the_run(tmp_path):
+    rd = make_run(tmp_path)
+    trials.log_trial("extra", {}, log_path=rd / g2.LOG_NAME, code_version="t")  # N drifts from run_info
+    with pytest.raises(RuntimeError, match="trial count"):
+        g2.aggregate(rd)
+    info = json.loads((rd / "results" / "run_info.json").read_text())
+    (rd / "results" / "run_info.json").write_text(json.dumps({**info, "log_path": str(tmp_path / "missing.jsonl")}))
+    with pytest.raises(RuntimeError, match="missing"):
+        g2.aggregate(rd)
 
 
 def test_run_all_refuses_existing_log(tmp_path):

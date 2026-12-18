@@ -30,6 +30,7 @@ LOG_NAME = "g2_trials.jsonl"
 PRIMARY = ad.PRIMARY
 ORDER = ("p2_6", "p2_5", "p2_7")  # d-e7e2: premise last, prior_trials = trials already in the log
 MOSTLY_MIN = 3  # d-bfa3: GO needs rule 1 AND >= 3 of rules 2-5, rule 2 among them
+DEV_YEARS = range(2010, 2022)  # d-d3c6: judged on development years 2010-2021 only
 _rj, _wj = ad.read_json, ad.write_json
 
 
@@ -48,9 +49,14 @@ def run_all(run_dir, *, log_path=None, order=ORDER, premise_variants=(PRIMARY,),
         raise ValueError(f"trial log {log} must live under the run dir {rd}")
     if sorted(order) != sorted(_STEPS):
         raise ValueError(f"order must be a permutation of {sorted(_STEPS)}, got {list(order)}")
+    res = rd / "results"
+    if res.exists() and any(res.iterdir()):
+        raise FileExistsError(f"{res} is not empty: stale results (e.g. a rehearsal p2_7/*.json) would be scored; use a fresh run_dir")
     man = json.loads((rd / "manifest.json").read_text(encoding="utf-8"))
     if set(man["variants"]) != set(pipeline.VARIANTS):
         raise ValueError(f"manifest variants {sorted(man['variants'])} != pre-registered {sorted(pipeline.VARIANTS)}")
+    if list(man.get("years", [])) != list(DEV_YEARS):
+        raise ValueError(f"manifest years {man.get('years')} != pre-registered development years {list(DEV_YEARS)} (d-d3c6)")
     ctx = ad.Ctx(rd, man, log, seed, k_draws, tuple(premise_variants), engine_check)
     info = {"order": list(order), "log_path": str(log), "started": dt.datetime.now(dt.timezone.utc).isoformat(),
             "seed": seed, "k_draws": k_draws, "premise_variants": list(premise_variants), "complete": False, "done": []}
@@ -122,9 +128,14 @@ def _premise(res: Path) -> tuple[RuleRow, bool | None]:
 
 def aggregate(run_dir, *, log_path=None) -> G2Verdict:
     rd = Path(run_dir)
-    log, res = (Path(log_path) if log_path else rd / LOG_NAME), rd / "results"
-    if not _rj(res / "run_info.json").get("complete"):
+    res = rd / "results"
+    info = _rj(res / "run_info.json")
+    if not info.get("complete"):
         raise RuntimeError("Gate 2 run is not complete (results/run_info.json): aggregate only the full, final run")
+    log = Path(log_path) if log_path else Path(info["log_path"])  # the log run_all actually wrote (d-1eb3 (1))
+    if not log.exists() or trials.count_trials(log_path=log, strict=True) != info.get("n_trials"):
+        raise RuntimeError(f"trial log {log} missing or its trial count != run_info n_trials {info.get('n_trials')}: "
+                           "the DSR of record needs N = every trial of THIS run")
     man = _rj(rd / "manifest.json")
     names = list(man["variants"])
     S = {v: _rj(res / "p2_5" / v / "summary.json") for v in names}
