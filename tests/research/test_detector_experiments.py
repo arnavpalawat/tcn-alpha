@@ -425,3 +425,65 @@ def test_merged_breach_is_placebo_only_if_all_sources_are():
     t = de.sweep_table(ev, up).sort("event_id")
     assert t["is_placebo"].to_list() == [False, True, False]
     assert t["group"].to_list() == ["pd", "placebo", "round"]
+
+
+# ------------------------------------------------------------------------------------------ Gate 2 amendment (S1-S3)
+
+def test_bh_qvalues_known_values_and_nan():
+    q = de.bh_qvalues([0.01, 0.04, 0.03, float("nan"), 0.5])
+    assert q[0] == pytest.approx(0.04) and q[1] == pytest.approx(0.0533333, abs=1e-6)
+    assert q[2] == pytest.approx(0.0533333, abs=1e-6) and math.isnan(q[3]) and q[4] == pytest.approx(0.5)
+
+
+def test_logging_requires_explicit_path_and_scratch_is_not_default(tmp_path):
+    with pytest.raises(ValueError, match="explicit log_path"):
+        de.log_comparisons("x", {}, [{"p": 0.1}], log_path=None)
+    assert "scratch" in de.scratch_log_path(tmp_path).parts and de.scratch_log_path(tmp_path) != trials.default_log_path()
+
+
+def test_round_comparison_has_q_and_era_columns(tmp_path):
+    _, cmp_df = run_round(0.0, seed=12, log_path=tmp_path / "t.jsonl")
+    assert {"q", "diff_pre", "diff_post", "same_sign"} <= set(cmp_df.columns)
+    r = row(cmp_df, "round_00", "placebo", 6, "gross_pips")
+    assert 0 <= r["q"] <= 1 and r["q"] >= r["p"] - 1e-12
+    assert r["same_sign"] is None  # 2024-only synthetic data: the pre-2013 era is empty
+
+
+def test_era_split_flags_opposite_signs():
+    n = 40
+    t = pl.DataFrame({"horizon": [1] * n, "day": list(range(n)), "post2013": [False] * 20 + [True] * 20,
+                      "gross_pips": [1.0] * 20 + [-1.0] * 20})
+    r = de.compare(t, None, keys={"k": 1}, metrics=("gross_pips",), n_boot=50)[0]
+    assert r["diff_pre"] == 1.0 and r["diff_post"] == -1.0 and r["same_sign"] is False
+
+
+def test_round_placebo_grid_has_same_spacing_as_real():
+    assert de.PLACEBO_SPACING == de.ROUND_FAMILIES["round_00"][0] and len(de.PLACEBO_OFFSETS) == len(de.ROUND_FAMILIES)
+    ba = de.BarArrays.from_frame(bars_from_closes(ar_path(60_000, 3)))
+    nr = sum(len(de.grid_crossings(ba, *v, refractory=6)[0]) for v in de.ROUND_FAMILIES.values())
+    npl = sum(len(de.grid_crossings(ba, de.PLACEBO_SPACING, o, refractory=6, exclude_near_50=2.0)[0]) for o in de.PLACEBO_OFFSETS)
+    assert 0.5 < npl / nr < 2.0  # equal line density: comparable visit counts (old 17-pip grid had ~6x)
+
+
+def test_stratified_placebo_removes_composition_confound():
+    # real: all sweeps in strata A (mean 0) and B (mean 10) 50/50; placebo is 90% A, 10% B with the SAME stratum means
+    def frame(n_a, n_b):
+        return pl.DataFrame({"horizon": [1] * (n_a + n_b), "day": list(range(n_a + n_b)),
+                             "sweep_session": ["london"] * (n_a + n_b), "post2013": [True] * (n_a + n_b),
+                             "depth": ["<0.25"] * n_a + ["1+"] * n_b, "gross_pips": [0.0] * n_a + [10.0] * n_b})
+    real, plc = frame(50, 50), frame(90, 10)
+    naive = de.compare(real, plc, keys={}, metrics=("gross_pips",), n_boot=50)[0]["diff"]
+    sr, sp = de.stratify_placebo(real, plc)
+    strat = de.compare(sr, sp, keys={}, metrics=("gross_pips",), n_boot=50)[0]["diff"]
+    assert naive == pytest.approx(4.0) and strat == pytest.approx(0.0)
+    # strata with too few placebo rows are dropped from BOTH sides
+    sr2, sp2 = de.stratify_placebo(real, frame(90, 3))
+    assert set(sr2["depth"]) == {"<0.25"} and set(sp2["depth"]) == {"<0.25"}
+
+
+def test_sweep_comparison_is_stratified_and_logged(tmp_path):
+    bars, ev, up = planted_reversal_case()
+    _, _, cmp_df = de.sweep_experiment(bars, ev, up, de.constant_cost(0.6), horizons=(6,), n_boot=100, seed=2,
+                                       log_path=tmp_path / "t.jsonl")
+    plc = cmp_df.filter(pl.col("baseline") == "placebo")
+    assert plc.height and set(plc["stratified"].drop_nulls()) == {"session x depth"} and "q" in cmp_df.columns
