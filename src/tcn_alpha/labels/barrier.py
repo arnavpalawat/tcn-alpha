@@ -250,15 +250,8 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip, w
     if anyhit.any():
         k = int(np.argmax(anyhit))
         j = i0 + k
-        s, t = bool(sl_hit[k]), bool(tp_hit[k])
-        if s and sl_gap[k]:
-            hit, px = "sl", float(ox[k])
-        elif t and tp_gap[k]:
-            hit, px = "tp", float(ox[k])
-        elif s and t:
-            hit, px, tie = _break_tie(B, j, long, x_side, sl, tp, s5_ts, s5_px)
-        else:
-            hit, px = ("sl", sl) if s else ("tp", tp)
+        hit, px, tie, fill_us = _barrier_fill(B, j, long, x_side, sl, tp, s5_ts, s5_px,
+                                              (bool(sl_hit[k]), bool(tp_hit[k]), bool(sl_gap[k]), bool(tp_gap[k])))
         exit_reason, censored = hit, False
         exit_bar = j
         px_exit = px
@@ -290,31 +283,46 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip, w
     if censored:
         return (0, None, None, t0, t1, entry_open, E, None, exit_reason, "none", bars_held, mfe, mae, True)
     kind = {"sl": "stop", "tp": "limit", "time": "market", "weekend": "market"}[exit_reason]
-    ts_exit = _dt(B.close_us[exit_bar] if exit_reason == "weekend" else B.open_us[exit_bar])
+    if exit_reason in ("sl", "tp"):  # the engine prices slippage at the fill record's ts
+        ts_exit = _dt(fill_us)
+    else:
+        ts_exit = _dt(B.close_us[exit_bar] if exit_reason == "weekend" else B.open_us[exit_bar])
     px_net = px_exit - d * costs.slippage(ts_exit, -d, kind)
     pnl = (px_net - E) * d - 2.0 * costs.commission(units) / units
     label = {"tp": 1, "sl": -1, "time": 0, "weekend": 0}[exit_reason]
     return (label, pnl / risk, pnl / pip, t0, t1, entry_open, E, px_net, exit_reason, tie, bars_held, mfe, mae, False)
 
 
-def _break_tie(B: _Tf, j: int, long: bool, x_side: str, sl: float, tp: float, s5_ts, s5_px):
-    """Both barriers touched inside bar j. Returns (hit, exit_price, tie_rule)."""
-    if s5_ts is None:
-        return "sl", sl, "no_s5_stop_first"
-    a, b = np.searchsorted(s5_ts, [B.open_us[j], B.close_us[j]], side="left")
-    if b <= a:
-        return "sl", sl, "no_s5_stop_first"
-    o, h, l = (s5_px[f"{x_side}_{k}"][a:b] for k in "ohl")
-    sl_hit, tp_hit, sl_gap, tp_gap = _hits(long, o, h, l, sl, tp)
-    anyhit = sl_hit | tp_hit
-    if not anyhit.any():  # S5 inconsistent with the bar: cannot order the touches
-        return "sl", sl, "no_s5_stop_first"
-    k = int(np.argmax(anyhit))
-    s, t = bool(sl_hit[k]), bool(tp_hit[k])
-    if s and sl_gap[k]:
-        return "sl", float(o[k]), "s5"
-    if t and tp_gap[k]:
-        return "tp", float(o[k]), "s5"
-    if s and t:
-        return "sl", sl, "s5_same_candle_stop_first"
-    return ("sl", sl, "s5") if s else ("tp", tp, "s5")
+def _barrier_fill(B: _Tf, j: int, long: bool, x_side: str, sl: float, tp: float, s5_ts, s5_px, bar_hit):
+    """Fill of a barrier touched in M5 bar j, mirroring the P2.2 engine `_check_exit`.
+
+    `bar_hit` = (sl_hit, tp_hit, sl_gap, tp_gap) of the bar record. The FIRST S5 candle touching either barrier
+    decides: a stop wins within one candle; fill = the candle's executable open if already through the level,
+    else the level; fill time = that candle's ts. Without a touching S5 candle (no S5 / inconsistent) the bar
+    record decides: stop first, fill at the bar open if gapped (ts = bar open) else the level (ts = bar close).
+    Returns (hit, exit_price, tie_rule, fill_ts_us); tie_rule is "none" for a single barrier.
+    """
+    s_b, t_b, sg_b, tg_b = bar_hit
+    both = s_b and t_b
+    if s5_ts is not None:
+        a, b = np.searchsorted(s5_ts, [B.open_us[j], B.close_us[j]], side="left")
+        if b > a:
+            o, h, l = (s5_px[f"{x_side}_{k}"][a:b] for k in "ohl")
+            sl_hit, tp_hit, sl_gap, tp_gap = _hits(long, o, h, l, sl, tp)
+            anyhit = sl_hit | tp_hit
+            if anyhit.any():
+                k = int(np.argmax(anyhit))
+                s, t = bool(sl_hit[k]), bool(tp_hit[k])
+                tie = "s5_same_candle_stop_first" if (s and t) else ("s5" if both else "none")
+                us = int(s5_ts[a + k])
+                if s:
+                    return "sl", float(o[k]) if sl_gap[k] else sl, tie, us
+                return "tp", float(o[k]) if tp_gap[k] else tp, tie, us
+    tie = "no_s5_stop_first" if both else "none"
+    if s_b:
+        gap, px, hit = sg_b, sl, "sl"
+    else:
+        gap, px, hit = tg_b, tp, "tp"
+    if gap:
+        return hit, float(B.px[f"{x_side}_o"][j]), tie, int(B.open_us[j])
+    return hit, px, tie, int(B.close_us[j])
