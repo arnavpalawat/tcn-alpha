@@ -208,3 +208,24 @@ def test_candles_source_refuses_sealed_and_post_dev_windows(tmp_path):
         splits.guard(pl.DataFrame({"ts": [dt.datetime(2024, 3, 1, tzinfo=dt.timezone.utc)]}), "development", instrument="EUR_USD", time_cols=("ts",))
     with pytest.raises(SystemExit, match="no bars"):
         suite.main(["--source", "candles", "--tf", "M5", "--start", "2011-03-02", "--end", "2011-03-04"])
+
+
+def test_bars_source_warmup_feeds_detectors_but_reports_window_only(tmp_path):
+    _write_bars(tmp_path)
+    out = tmp_path / "run"
+    t0 = dt.datetime(2010, 3, 3, tzinfo=dt.timezone.utc)
+    assert suite.main(["--tf", "M5", "--start", "2010-03-03", "--end", "2010-03-05", "--warmup-days", "1", "--charts", "0", "--t1-cuts", "0",
+                       "--detectors", "swings", "--out", str(out)]) == 0
+    s = json.loads((out / "summary.json").read_text())
+    assert s["source"] == "bars" and s["warmup_bars"] > 0 and pl.read_parquet(out / "features.parquet")["ts_close"].min() >= t0
+
+
+def test_chart_failure_is_recorded_not_fatal(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise ValueError("ended_at precedes known_at")
+    monkeypatch.setattr(suite, "render", boom)
+    errs: list[str] = []
+    (tmp_path / "c").mkdir()
+    assert suite.render_charts(run_suite(BARS.head(300), "M5", ["swings"]), BARS.head(300), "M5", tmp_path / "c", 2, errs) == [] and len(errs) == 2
+    with pytest.raises(ValueError):
+        suite.render_charts(run_suite(BARS.head(300), "M5", ["swings"]), BARS.head(300), "M5", tmp_path / "c", 1)
