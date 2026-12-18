@@ -13,6 +13,11 @@ M5 = dt.timedelta(minutes=5)
 PIP = 1e-4
 
 
+from tcn_alpha.labels.setups import SetupParams
+
+SETUP = SetupParams(killzones=tuple(bl.KILLZONES)).as_dict()  # the synthetic candidates also sit in asia
+
+
 class FixedCosts:
     """Fake cost model: adverse slippage per kind (price units), no commission."""
 
@@ -147,7 +152,7 @@ def dec_idx(bars, known):
 def test_random_entries_preserve_direction_distances_session_and_month():
     bars, cands = make_world(5, n_days=60, n_cand=50)
     cfg = bl.BaselineConfig(horizon=24, k_draws=4, seed=11, exclude_bars=12)
-    pl_ = bl.matched_random_entries(cands, bars, cfg)
+    pl_ = bl.matched_random_entries(cands, bars, cfg, session_features=None)
     assert pl_.height == cands.height * 4
     real = {r["candidate_id"]: r for r in cands.iter_rows(named=True)}
     kz = bl.killzone_labels(pl_["known_at"]).to_list()
@@ -164,9 +169,9 @@ def test_random_entries_preserve_direction_distances_session_and_month():
 def test_random_entries_avoid_real_candidates_and_are_deterministic():
     bars, cands = make_world(5, n_days=60, n_cand=50)
     cfg = bl.BaselineConfig(horizon=24, k_draws=6, seed=11, exclude_bars=12)
-    a, b = bl.matched_random_entries(cands, bars, cfg), bl.matched_random_entries(cands, bars, cfg)
+    a, b = bl.matched_random_entries(cands, bars, cfg, session_features=None), bl.matched_random_entries(cands, bars, cfg, session_features=None)
     assert a.equals(b)
-    assert not a.equals(bl.matched_random_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=6, seed=12)))
+    assert not a.equals(bl.matched_random_entries(cands, bars, bl.BaselineConfig(horizon=24, k_draws=6, seed=12), session_features=None))
     real_i, plc_i = dec_idx(bars, cands["known_at"]), dec_idx(bars, a["known_at"])
     assert np.abs(plc_i[:, None] - real_i[None, :]).min() > cfg.exclude_bars
     assert plc_i.max() + cfg.horizon <= bars.height - 1  # the whole horizon is visible
@@ -255,12 +260,12 @@ def test_every_configuration_reaches_the_trial_log(tmp_path):
     log = tmp_path / "trials.jsonl"
     for horizon, k in ((24, 5), (12, 5), (24, 7)):
         cfg = bl.BaselineConfig(horizon=horizon, k_draws=k, n_boot=50, test_span=dt.timedelta(days=15))
-        bl.run_baselines(cands, bars, None, cfg, FixedCosts(), session_features=None, setup_params={"W1": 12}, log_path=log)
+        bl.run_baselines(cands, bars, None, cfg, FixedCosts(), session_features=None, setup_params=SETUP, log_path=log)
     recs = trials.read_trials(log_path=log)
-    assert trials.count_trials(log_path=log) == 9  # 3 configurations x 3 arms
-    assert sorted({r["experiment"] for r in recs}) == ["p2_5/placebo_zone", "p2_5/random_entry", "p2_5/rule_only"]
+    assert trials.count_trials(log_path=log) == 3  # 3 configurations, one trial each; arms are not trials
+    assert sorted({r["experiment"] for r in recs}) == ["p2_5/rule_only"]
     keys = {(r["experiment"], r["params"]["horizon"], r["params"]["k_draws"]) for r in recs}
-    assert len(keys) == 9 and all(r["params"]["setup"] == {"W1": 12} and r["folds"] for r in recs)
+    assert len(keys) == 3 and all(r["params"]["setup"] == SETUP and r["folds"] for r in recs)
     assert all(len(r["returns"]) > 0 for r in recs)
 
 
@@ -289,7 +294,7 @@ def test_report_renders_every_section_on_synthetic_results(planted, tmp_path):
 def test_cli_parser_only_no_data_access():
     """The real-data entry point is parsed here, never executed."""
     a = bl.build_parser().parse_args(["--candidates", "c.parquet", "--horizon", "24", "--k-draws", "50"])
-    assert (a.horizon, a.k_draws, a.w2, a.end) == (24, 50, 24, "2022-01-01")
+    assert (a.horizon, a.k_draws, a.w2, a.end) == (24, 50, None, "2022-01-01")
 
 
 def test_placebo_zone_touches_wait_in_blackout_and_rollover():
