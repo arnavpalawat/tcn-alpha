@@ -77,6 +77,9 @@ def test_planted_vol_effect_detected_and_survives():
     r = brow(res, "london_open", 30)
     assert r["diff"] > 0 and r["q"] < 0.05 and r["ratio_exec"] >= 1.5 and r["survives"]
     assert res.pivot_survives and "PIVOT test (time/vol buckets): survives" in tv.render_markdown(res)
+    both = res.pivot_survives and res.directional_survives  # overall PIVOT needs BOTH (user decision)
+    want = "survives" if both else "does not survive"
+    assert f"PIVOT test (overall, both required): {want}" in tv.render_markdown(res)
     assert r["same_sign"] is None  # 2015-only data: the pre-2013 era is empty
 
 

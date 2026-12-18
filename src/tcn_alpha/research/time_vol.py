@@ -33,6 +33,7 @@ sign(mid_c - mid_o) of that bar (0 -> no trade). Entry at the executable close o
 long buys ask, short sells bid), exit at ts_close = L + h at the opposite side. exec_pips = P&L net of the spread; net_pips
 = mid P&L - cost_fn(entry) as cross-check. Test: mean exec_pips > 0, block bootstrap vs zero. Same BH family.
 PIVOT (bucket test) survives if any bucket x horizon survives; the directional test is reported on its own line.
+Overall PIVOT (user decision after d-0c31): BOTH a surviving bucket AND the directional test are required.
 Era split (d-d3c6 #5): `diff_pre` / `diff_post` by start time vs 2013-01-01 UTC and `same_sign`.
 """
 
@@ -296,7 +297,7 @@ def render_markdown(res: TimeVolResult, digits: int = 3) -> str:
                    f"q={_f(r['q'], 4)} same_sign_2013={r['same_sign']}")
     out += ["", f"PIVOT test (time/vol buckets): {'survives' if res.pivot_survives else 'does not survive'}",
             f"PIVOT test (directional): {'survives' if res.directional_survives else 'does not survive'}",
-            f"PIVOT test (overall, either): {'survives' if res.pivot_survives or res.directional_survives else 'does not survive'}", ""]
+            f"PIVOT test (overall, both required): {'survives' if res.pivot_survives and res.directional_survives else 'does not survive'}", ""]
     return "\n".join(out)
 
 
