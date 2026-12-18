@@ -157,6 +157,10 @@ def test_run_baselines_verdict_and_report(tmp_path):
     assert v["rule2"]["n_trials"] == 1 and v["rule2"]["fold_wins"]["threshold"] == 0.6
     assert v["rule2"]["t_eff"] <= v["rule2"]["n_pairs"]
     assert v["rule2"]["pass"] is True and v["rule3"]["pass"] is True
+    # the aggregator recomputes the rule-2 DSR of record from the exposed inputs (final N, conservative variance)
+    assert res.diff is not None and res.diff.size == res.dsr.n and res.t_eff == pytest.approx(res.dsr.t_eff)
+    again = bl.differential_dsr(res.diff, res.dsr.n_trials, float("nan"), res.t_eff)
+    assert again.dsr == pytest.approx(res.dsr.dsr) and again.sr == pytest.approx(res.dsr.sr)
     md = bl.render_report(res)
     for line in ("Rule 2 (", "Rule 3 (", "Rule 4 (", "Rule 5 ("):
         assert line in md

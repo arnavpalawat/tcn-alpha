@@ -782,6 +782,8 @@ class BaselineResult:
     era: dict = field(default_factory=dict)  # arm -> era_split
     dsr: DSRResult | None = None
     variant: str | None = None
+    diff: np.ndarray | None = None  # rule-2 DSR input: per-trade real minus mean matched-random R (known_at order)
+    t_eff: float | None = None  # rule-2 DSR input: overlap-adjusted trade count (effective_n)
 
 
 PLC_COLS = ("candidate_id", "real_id", "draw", "known_at", "tf", "ret_R")
@@ -864,6 +866,7 @@ def _evaluate_rules(res: BaselineResult, real: pl.DataFrame, plcs, bars, candida
     te = effective_n(j["t0"].to_list(), j["t1"].to_list(), _grid(bars, candidates["tf"].unique().to_list())) if j.height else 0.0
     n_trials = trials.count_trials(log_path=log_path)
     var, _ = trial_sharpe_variance(log_path)
+    res.diff, res.t_eff = diff, te  # so the Gate 2 aggregator can recompute the DSR with the final N / variance
     res.dsr = differential_dsr(diff, n_trials, var, te)
     fw, d = res.fold_wins["random_entry"], res.dsr
     ok2 = bool(fw["n_valid"] > 0 and fw["frac"] >= FOLD_WIN_THRESHOLD and d.passes)
