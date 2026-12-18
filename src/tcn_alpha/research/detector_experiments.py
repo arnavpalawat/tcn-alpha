@@ -15,7 +15,17 @@ Measurements (all signed in the experiment's trade direction, entry at the close
   gross_atr   gross move over ATR[t-1] at entry;  mfe_pips  best excursion within h bars (mid extremes)
   hit_target / bars_to_target  reached `target_pips` (default 5) within h bars, and how fast (NaN if not)
 Uncertainty: cluster bootstrap over UTC days (windows of one day overlap and share volatility), seeded.
-Every compared configuration is appended to the trial log (`validation.trials.log_trial`).
+Every compared configuration is appended to the trial log (`validation.trials.log_trial`) at an EXPLICIT path only:
+logging without `log_path` raises (never the default trial log implicitly); rehearsals use `scratch_log_path`.
+
+Gate 2 amendment d-0c31 additions
+  S1 era split : every comparison row carries `diff_pre` / `diff_post` (point estimates split at 2013-01-01 UTC by
+                 entry time) and `same_sign` (the two era effects have the same sign; NaN if an era is empty).
+  S2 BH q      : `q` = Benjamini-Hochberg q-value over each (experiment, baseline) family of comparison rows
+                 (all keys, horizons and metrics of that experiment are the family). `n_boot` defaults to 20000 (final runs).
+  S3 strata    : sweep real-vs-placebo is stratified by sweep session x depth (placebo reweighted to the real stratum mix);
+                 the round-number placebo grid has the SAME line spacing as the real families (equal visit rate).
+The P2.6 time / volatility pivot experiment lives in `tcn_alpha.research.time_vol`.
 """
 
 from __future__ import annotations
@@ -35,6 +45,8 @@ from tcn_alpha.smc.registry import SESSIONS
 from tcn_alpha.validation import trials
 
 PIP = 0.0001
+N_BOOT_DEFAULT = 20_000  # final-run bootstrap size (d-0c31); tests pass a small n_boot explicitly
+ERA_CUT = dt.datetime(2013, 1, 1, tzinfo=dt.timezone.utc)  # data-era break (d-d3c6 #5), by entry time
 CostFn = Callable[[dt.datetime], float]  # entry timestamp -> expected round-trip cost in pips
 METRICS = ("gross_pips", "exec_pips", "net_pips", "gross_atr", "mfe_pips", "hit_target")
 PRIMARY_METRICS = ("gross_pips", "exec_pips", "net_pips", "gross_atr")
@@ -54,6 +66,11 @@ CLASSES = ("wick_sweep", "failed_breakout", "held_breakout")
 PLACEBO = "placebo"
 B_TS, B_MID_H, B_MID_L, B_MID_C, B_BID_C, B_ASK_C, B_MID_O = (
     "ts_close", "mid_h", "mid_l", "mid_c", "bid_c", "ask_c", "mid_o")
+
+
+def scratch_log_path(out_dir: Path) -> Path:
+    """Trial log for rehearsals / dry runs. Never the real log, so it can never inflate the deflation N."""
+    return Path(out_dir) / "scratch" / "trials_scratch.jsonl"
 
 
 def constant_cost(pips: float) -> CostFn:
@@ -132,7 +149,7 @@ def forward_returns(ba: BarArrays, idx: Sequence[int], direction: Sequence[int],
 
     Rows are dropped when the horizon runs past the data or spans a gap (close-to-close time > max_span_mult * h *
     median bar step, e.g. a weekend). Columns: sig (position in `idx`), idx, horizon, direction, day, session,
-    atr_prev, + METRICS + bars_to_target.
+    post2013 (entry time >= ERA_CUT), atr_prev, + METRICS + bars_to_target.
     """
     ix, d = np.asarray(idx, dtype=np.int64), np.asarray(direction, dtype=np.int64)
     if len(ix) != len(d) or (len(d) and not np.isin(d, (-1, 1)).all()):
@@ -140,6 +157,7 @@ def forward_returns(ba: BarArrays, idx: Sequence[int], direction: Sequence[int],
     n, frames = len(ba), []
     cost = np.array([cost_fn(ba.ts[i]) for i in ix], dtype=float)
     ts_ns = np.array([t.timestamp() for t in ba.ts])
+    cut = ERA_CUT.timestamp()
     for h in horizons:
         ok = ix + h < n
         sel = np.flatnonzero(ok)
@@ -159,24 +177,27 @@ def forward_returns(ba: BarArrays, idx: Sequence[int], direction: Sequence[int],
         atr = ba.atr_prev[i]
         frames.append(pl.DataFrame({
             "sig": sel, "idx": i, "horizon": np.full(len(i), h), "direction": dd, "day": ba.day[i],
-            "session": ba.session[i], "atr_prev": atr, "gross_pips": gross, "exec_pips": ex,
+            "session": ba.session[i], "post2013": ts_ns[i] >= cut, "atr_prev": atr, "gross_pips": gross, "exec_pips": ex,
             "net_pips": gross - cost[sel], "gross_atr": np.where(atr > 0, gross * pip / atr, np.nan),
             "mfe_pips": exc.max(axis=1), "hit_target": hit_any.astype(float), "bars_to_target": btt}))
     schema = {"sig": pl.Int64, "idx": pl.Int64, "horizon": pl.Int64, "direction": pl.Int64, "day": pl.Int64,
-              "session": pl.String, "atr_prev": pl.Float64, **{m: pl.Float64 for m in METRICS}, "bars_to_target": pl.Float64}
+              "session": pl.String, "post2013": pl.Boolean, "atr_prev": pl.Float64, **{m: pl.Float64 for m in METRICS}, "bars_to_target": pl.Float64}
     return pl.concat(frames) if frames else pl.DataFrame(schema=schema)
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # cluster bootstrap
 
-def _cluster_stats(vals: np.ndarray, cl: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _cluster_stats(vals: np.ndarray, cl: np.ndarray, w: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Per-cluster (sum of w*v, sum of w); w=None means unit weights."""
     _, inv = np.unique(cl, return_inverse=True)
-    return np.bincount(inv, weights=vals), np.bincount(inv).astype(float)
+    w = np.ones(len(vals)) if w is None else w
+    return np.bincount(inv, weights=vals * w), np.bincount(inv, weights=w)
 
 
-def _resampled_means(vals: np.ndarray, cl: np.ndarray, n_boot: int, rng: np.random.Generator) -> np.ndarray:
-    s, c = _cluster_stats(vals, cl)
+def _resampled_means(vals: np.ndarray, cl: np.ndarray, n_boot: int, rng: np.random.Generator,
+                     w: np.ndarray | None = None) -> np.ndarray:
+    s, c = _cluster_stats(vals, cl, w)
     k, out = len(s), np.empty(n_boot)
     for a in range(0, n_boot, 500):
         pick = rng.integers(0, k, size=(min(500, n_boot - a), k))
@@ -184,10 +205,18 @@ def _resampled_means(vals: np.ndarray, cl: np.ndarray, n_boot: int, rng: np.rand
     return out
 
 
+def _wmean(v: np.ndarray, w: np.ndarray | None) -> float:
+    if not len(v):
+        return math.nan
+    return float(v.mean()) if w is None else (float((v * w).sum() / w.sum()) if w.sum() > 0 else math.nan)
+
+
 def cluster_bootstrap(a: np.ndarray, a_cl: np.ndarray, b: np.ndarray | None = None, b_cl: np.ndarray | None = None, *,
-                      n_boot: int = 2000, seed: int = 0, alpha: float = 0.05) -> dict[str, float]:
+                      n_boot: int = N_BOOT_DEFAULT, seed: int = 0, alpha: float = 0.05,
+                      b_w: np.ndarray | None = None) -> dict[str, float]:
     """Mean of `a` (minus mean of `b` if given, else minus 0) with a percentile CI and a two-sided bootstrap p-value,
-    resampling whole clusters (days) independently within each group. NaN values are dropped. Deterministic in `seed`."""
+    resampling whole clusters (days) independently within each group. NaN values are dropped. Deterministic in `seed`.
+    `b_w` = non-negative observation weights for `b` (weighted mean; used for stratum standardisation)."""
     a, a_cl = np.asarray(a, float), np.asarray(a_cl)
     keep = ~np.isnan(a)
     a, a_cl = a[keep], a_cl[keep]
@@ -201,9 +230,10 @@ def cluster_bootstrap(a: np.ndarray, a_cl: np.ndarray, b: np.ndarray | None = No
         b, b_cl = np.asarray(b, float), np.asarray(b_cl)
         kb = ~np.isnan(b)
         b, b_cl = b[kb], b_cl[kb]
-        if not len(b):
+        bw = None if b_w is None else np.asarray(b_w, float)[kb]
+        if not len(b) or (bw is not None and bw.sum() <= 0):
             return nan
-        boot, mb, nb = boot - _resampled_means(b, b_cl, n_boot, rng), float(b.mean()), len(b)
+        boot, mb, nb = boot - _resampled_means(b, b_cl, n_boot, rng, bw), _wmean(b, bw), len(b)
     diff = float(a.mean()) - mb
     p = min(1.0, 2 * (min((boot <= 0).sum(), (boot >= 0).sum()) + 1) / (n_boot + 1))
     lo, hi = np.quantile(boot, [alpha / 2, 1 - alpha / 2])
@@ -211,17 +241,62 @@ def cluster_bootstrap(a: np.ndarray, a_cl: np.ndarray, b: np.ndarray | None = No
             "diff": diff, "ci_lo": float(lo), "ci_hi": float(hi), "p": float(p)}
 
 
+def bh_qvalues(p: Sequence[float]) -> np.ndarray:
+    """Benjamini-Hochberg q-values (monotone, capped at 1). NaN p-values stay NaN and do not count toward m."""
+    p = np.asarray(p, float)
+    q = np.full(len(p), np.nan)
+    ok = np.flatnonzero(~np.isnan(p))
+    if not len(ok):
+        return q
+    order = ok[np.argsort(p[ok], kind="stable")]
+    m = len(order)
+    adj = np.minimum.accumulate((p[order] * m / np.arange(1, m + 1))[::-1])[::-1]
+    q[order] = np.minimum(adj, 1.0)
+    return q
+
+
+def add_bh_q(rows: list[dict], family_keys: Sequence[str] = ("experiment", "baseline")) -> list[dict]:
+    """Add `q` to every row: BH over each family (rows sharing `family_keys`). Returns the same rows (mutated)."""
+    fams: dict[tuple, list[int]] = {}
+    for i, r in enumerate(rows):
+        fams.setdefault(tuple(r.get(k) for k in family_keys), []).append(i)
+    for ix in fams.values():
+        for i, q in zip(ix, bh_qvalues([rows[i]["p"] for i in ix])):
+            rows[i]["q"] = float(q)
+    return rows
+
+
+def _era_diff(t: pl.DataFrame, base: pl.DataFrame | None, metric: str, post: bool) -> float:
+    """Point estimate of the effect within one era (test mean minus (weighted) base mean, or minus 0)."""
+    t = t.filter(pl.col("post2013") == post)[metric].drop_nans().drop_nulls().to_numpy()
+    if not len(t):
+        return math.nan
+    if base is None:
+        return float(t.mean())
+    bb = base.filter(pl.col("post2013") == post).filter(~pl.col(metric).is_nan() & pl.col(metric).is_not_null())
+    if not bb.height:
+        return math.nan
+    w = bb["w"].to_numpy() if "w" in bb.columns else None
+    return float(t.mean()) - _wmean(bb[metric].to_numpy(), w)
+
+
 def compare(test: pl.DataFrame, base: pl.DataFrame | None, *, keys: Mapping[str, object], metrics: Sequence[str] = METRICS,
-            n_boot: int = 2000, seed: int = 0, base_name: str = "placebo") -> list[dict]:
-    """One tidy row per (horizon, metric): `test` vs `base` (None = vs zero). Frames are `forward_returns` output."""
+            n_boot: int = N_BOOT_DEFAULT, seed: int = 0, base_name: str = "placebo") -> list[dict]:
+    """One tidy row per (horizon, metric): `test` vs `base` (None = vs zero). Frames are `forward_returns` output.
+    If `base` has a `w` column the base mean is weighted by it. Rows carry the era split (`diff_pre`, `diff_post`,
+    `same_sign`); `q` is added by the experiment via `add_bh_q` once the whole family is known."""
     rows = []
     for h in sorted(test["horizon"].unique().to_list()):
         t = test.filter(pl.col("horizon") == h)
         b = None if base is None else base.filter(pl.col("horizon") == h)
+        bw = None if b is None or "w" not in b.columns else b["w"].to_numpy()
         for m in metrics:
             r = cluster_bootstrap(t[m].to_numpy(), t["day"].to_numpy(), None if b is None else b[m].to_numpy(),
-                                  None if b is None else b["day"].to_numpy(), n_boot=n_boot, seed=seed)
-            rows.append({**keys, "baseline": base_name if base is not None else "zero", "horizon": h, "metric": m, **r})
+                                  None if b is None else b["day"].to_numpy(), n_boot=n_boot, seed=seed, b_w=bw)
+            pre, post = _era_diff(t, b, m, False), _era_diff(t, b, m, True)
+            same = bool(pre * post > 0) if not (math.isnan(pre) or math.isnan(post)) else None
+            rows.append({**keys, "baseline": base_name if base is not None else "zero", "horizon": h, "metric": m, **r,
+                         "diff_pre": pre, "diff_post": post, "same_sign": same})
     return rows
 
 
@@ -240,16 +315,23 @@ def _clean(x):
     return x
 
 
+RESULT_KEYS = frozenset({"n_a", "n_b", "mean_a", "mean_b", "diff", "ci_lo", "ci_hi", "p", "q", "diff_pre", "diff_post",
+                         "same_sign"})
+
+
 def log_comparisons(experiment: str, params: Mapping, rows: Sequence[Mapping], *, log_path: Path | None,
-                    enabled: bool = True) -> int:
+                    enabled: bool = True, result_keys: frozenset[str] = RESULT_KEYS) -> int:
     """Append ONE trial per compared (key, horizon, metric) row, params = full config + the row's key. Returns count.
-    The DSR needs the honest number of looks, so every metric the report prints is a trial."""
+    The DSR needs the honest number of looks, so every metric the report prints is a trial. `log_path` is REQUIRED
+    when logging (ValueError otherwise): the default trial log is never written implicitly."""
     if not enabled:
         return 0
-    res_keys = {"n_a", "n_b", "mean_a", "mean_b", "diff", "ci_lo", "ci_hi", "p"}
+    if log_path is None:
+        raise ValueError("trial logging needs an explicit log_path (use log=False, a tmp path, or scratch_log_path "
+                         "for rehearsals); the default trial log is never used implicitly")
     for r in rows:
-        key = {k: v for k, v in r.items() if k not in res_keys}
-        trials.log_trial(experiment, _clean({**params, **key}), metrics=_clean({k: r[k] for k in res_keys if k in r}),
+        key = {k: v for k, v in r.items() if k not in result_keys}
+        trials.log_trial(experiment, _clean({**params, **key}), metrics=_clean({k: r[k] for k in result_keys if k in r}),
                          log_path=log_path)
     return len(rows)
 
@@ -288,22 +370,33 @@ def grid_crossings(ba: BarArrays, spacing_pips: float, offset_pips: float, *, re
     return np.array(idx, dtype=np.int64), np.array(dirs, dtype=np.int64)
 
 
+PLACEBO_SPACING = 100.0  # = the real families' spacing: same lines per pip, so the same visit rate per line
+PLACEBO_OFFSETS = (13.0, 63.0)  # one placebo line per real line, 13 pips from any 00/50 level
+
+
 def round_number_experiment(bars: pl.DataFrame, cost_fn: CostFn, *, horizons: Sequence[int] = (3, 6, 12),
-                            target_pips: float = 5.0, refractory: int | None = None, placebo_spacing: float = 17.0,
-                            placebo_offset: float = 5.0, placebo_exclude: float = 2.0, n_boot: int = 2000, seed: int = 0,
+                            target_pips: float = 5.0, refractory: int | None = None,
+                            placebo_spacing: float = PLACEBO_SPACING, placebo_offsets: Sequence[float] = PLACEBO_OFFSETS,
+                            placebo_exclude: float = 2.0, n_boot: int = N_BOOT_DEFAULT, seed: int = 0,
                             log_path: Path | None = None, log: bool = True) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Forward move after crossing 00 / 50 lines vs crossing the placebo grid. Direction = the crossing direction, so
     positive = continuation (Osler SR150). Returns (observations, comparison):
       observations: one row per (crossing, horizon) with `family`, + forward_returns columns
       comparison  : per (family, horizon, metric): real-vs-placebo diff with bootstrap CI (baseline='placebo') and
-                    real-vs-zero (baseline='zero'); net_pips rows are net of cost_fn, gross_pips rows are not."""
+                    real-vs-zero (baseline='zero'); net_pips rows are net of cost_fn, gross_pips rows are not.
+    Placebo = the real grid shifted (same spacing, same number of lines per pip, same refractory), so a placebo line is
+    visited as often as a real one and the crossing-size selection is identical (the former 17-pip grid had ~6x the
+    lines, a different size bias). The placebo pools one grid per offset (one per real family)."""
     ba = BarArrays.from_frame(bars)
     ref = refractory if refractory is not None else max(horizons)
-    fams = {**ROUND_FAMILIES, PLACEBO: (placebo_spacing, placebo_offset)}
     obs = []
-    for fam, (sp, off) in fams.items():
-        idx, d = grid_crossings(ba, sp, off, refractory=ref, exclude_near_50=placebo_exclude if fam == PLACEBO else None)
-        obs.append(forward_returns(ba, idx, d, horizons, cost_fn, target_pips=target_pips).with_columns(family=pl.lit(fam)))
+    for fam, grids in {**{f: [v] for f, v in ROUND_FAMILIES.items()},
+                       PLACEBO: [(placebo_spacing, o) for o in placebo_offsets]}.items():
+        parts = [grid_crossings(ba, sp, off, refractory=ref, exclude_near_50=placebo_exclude if fam == PLACEBO else None)
+                 for sp, off in grids]
+        idx, d = np.concatenate([x[0] for x in parts]), np.concatenate([x[1] for x in parts])
+        o = np.argsort(idx, kind="stable")
+        obs.append(forward_returns(ba, idx[o], d[o], horizons, cost_fn, target_pips=target_pips).with_columns(family=pl.lit(fam)))
     obs_df = pl.concat(obs)
     plc = obs_df.filter(pl.col("family") == PLACEBO)
     rows: list[dict] = []
@@ -311,9 +404,10 @@ def round_number_experiment(bars: pl.DataFrame, cost_fn: CostFn, *, horizons: Se
         real = obs_df.filter(pl.col("family") == fam)
         for base in (plc, None):
             rows += compare(real, base, keys={"experiment": "round_numbers", "family": fam}, n_boot=n_boot, seed=seed)
+    add_bh_q(rows)
     cmp_df = pl.DataFrame(rows)
     params = {"horizons": list(horizons), "target_pips": target_pips, "refractory": ref, "placebo_spacing": placebo_spacing,
-              "placebo_offset": placebo_offset, "placebo_exclude": placebo_exclude, "n_boot": n_boot, "seed": seed}
+              "placebo_offsets": list(placebo_offsets), "placebo_exclude": placebo_exclude, "n_boot": n_boot, "seed": seed}
     log_comparisons("p2_6_round_numbers", params, rows, log_path=log_path, enabled=log)
     return obs_df, cmp_df
 
@@ -388,9 +482,24 @@ def implied_direction(cls: str, breach_dir: int) -> int:
     return breach_dir if cls == "held_breakout" else -breach_dir
 
 
+def stratify_placebo(real: pl.DataFrame, plc: pl.DataFrame, *, min_plc: int = 5) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Match placebo to real WITHIN strata (sweep session x depth bucket), per horizon.
+    Returns (real rows kept, placebo rows with weight `w`): the placebo stratum is reweighted so its total weight equals
+    the real count in that stratum, so the weighted placebo mean is the real stratum mix applied to placebo outcomes.
+    Strata with fewer than `min_plc` placebo rows, or no real rows, are dropped from both sides."""
+    st = pl.col("sweep_session") + "|" + pl.col("depth")
+    r, p = real.with_columns(stratum=st), plc.with_columns(stratum=st)
+    nr = r.group_by("horizon", "stratum").agg(n_real=pl.len())
+    npl = p.group_by("horizon", "stratum").agg(n_plc=pl.len())
+    tab = nr.join(npl, on=["horizon", "stratum"], how="inner").filter(pl.col("n_plc") >= min_plc)
+    tab = tab.with_columns(w=pl.col("n_real") / pl.col("n_plc"))
+    return (r.join(tab.select("horizon", "stratum"), on=["horizon", "stratum"], how="inner"),
+            p.join(tab.select("horizon", "stratum", "w"), on=["horizon", "stratum"], how="inner"))
+
+
 def sweep_experiment(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataFrame, cost_fn: CostFn, *,
                      horizons: Sequence[int] = (3, 6, 12), min_n: int = 30, metrics: Sequence[str] = PRIMARY_METRICS,
-                     n_boot: int = 2000, seed: int = 0, log_path: Path | None = None,
+                     n_boot: int = N_BOOT_DEFAULT, seed: int = 0, log_path: Path | None = None,
                      log: bool = True, require_placebo: bool = True) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Returns (rates, observations, comparison).
       rates       : base rates by group, level_type, session, depth, and group x depth (see `sweep_base_rates`)
@@ -431,8 +540,12 @@ def sweep_experiment(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataF
                     continue
                 keys = {"experiment": "sweep_outcomes", "class": cls, "group": name}
                 if plc.filter(pl.col("horizon") == horizons[0]).height >= min_n:
-                    rows += compare(cell, plc, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed)
+                    sc, sp = stratify_placebo(cell, plc)
+                    if sc.height:
+                        rows += compare(sc, sp, keys={**keys, "stratified": "session x depth"}, metrics=metrics,
+                                        n_boot=n_boot, seed=seed)
                 rows += compare(cell, None, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed)
+    add_bh_q(rows)
     params = {"horizons": list(horizons), "min_n": min_n, "metrics": list(metrics), "n_boot": n_boot, "seed": seed,
               "depth_edges": list(DEPTH_EDGES)}
     log_comparisons("p2_6_sweep_outcomes", params, rows, log_path=log_path, enabled=log)
@@ -472,7 +585,7 @@ def match_controls(ba: BarArrays, disp_idx: np.ndarray, disp_dir: np.ndarray, *,
 
 def displacement_experiment(bars: pl.DataFrame, events: pl.DataFrame, cost_fn: CostFn, *,
                             horizons: Sequence[int] = (1, 3, 6, 12), n_controls: int = 3, n_atr_buckets: int = 3,
-                            min_n: int = 30, metrics: Sequence[str] = PRIMARY_METRICS, n_boot: int = 2000, seed: int = 0,
+                            min_n: int = 30, metrics: Sequence[str] = PRIMARY_METRICS, n_boot: int = N_BOOT_DEFAULT, seed: int = 0,
                             log_path: Path | None = None, log: bool = True) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
     """Forward move after a displacement bar (entry at its close, in its direction: positive = continuation) vs matched
     non-displacement bars (same session, ATR regime and body direction, entered the same way).
@@ -500,6 +613,7 @@ def displacement_experiment(bars: pl.DataFrame, events: pl.DataFrame, cost_fn: C
         keys = {"experiment": "displacement", "session": name}
         rows += compare(t, c, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed, base_name="matched_control")
         rows += compare(t, None, keys=keys, metrics=metrics, n_boot=n_boot, seed=seed)
+    add_bh_q(rows)
     params = {"horizons": list(horizons), "n_controls": n_controls, "n_atr_buckets": n_atr_buckets, "min_n": min_n,
               "metrics": list(metrics), "n_boot": n_boot, "seed": seed}
     log_comparisons("p2_6_displacement", params, rows, log_path=log_path, enabled=log)
@@ -526,7 +640,7 @@ def run_detectors(bars: pl.DataFrame, tf: str) -> tuple[pl.DataFrame, pl.DataFra
 
 
 def run_all(bars: pl.DataFrame, events: pl.DataFrame, updates: pl.DataFrame, cost_fn: CostFn, *,
-            horizons: Sequence[int] = (3, 6, 12), n_boot: int = 2000, seed: int = 0, log_path: Path | None = None,
+            horizons: Sequence[int] = (3, 6, 12), n_boot: int = N_BOOT_DEFAULT, seed: int = 0, log_path: Path | None = None,
             log: bool = True) -> dict[str, pl.DataFrame]:
     """All three experiments on the SAME arguments: `bars` (bars schema), `events`/`updates` (core event frames from
     the sweep and displacement detectors; use `run_detectors`, since the suite sweep excludes placebo), and a cost callable. Every compared
@@ -601,7 +715,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--end", required=True, help="UTC, exclusive")
     p.add_argument("--out", type=Path, default=Path("reports/experiments"))
     p.add_argument("--horizons", type=int, nargs="+", default=[3, 6, 12])
-    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--n-boot", type=int, default=N_BOOT_DEFAULT)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--trial-log", type=Path, help="explicit trial log path (the real, counted log)")
+    g.add_argument("--scratch", action="store_true", help="rehearsal: log to <out>/scratch/trials_scratch.jsonl")
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args(argv)
     # lazy: nothing above this line can touch the data stores
@@ -617,9 +734,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("no bars for the requested window")
     events, updates = run_detectors(bars, a.tf)
     cost = model_cost(CostModel.from_data_root(config.data_dir(), a.instrument))
-    res = run_all(bars, events, updates, cost, horizons=tuple(a.horizons), n_boot=a.n_boot, seed=a.seed)
+    log_path = scratch_log_path(a.out) if a.scratch else a.trial_log
+    res = run_all(bars, events, updates, cost, horizons=tuple(a.horizons), n_boot=a.n_boot, seed=a.seed, log_path=log_path)
     for path in write_reports(res, a.out):
         print(path)
+    from tcn_alpha.data import news
+    from tcn_alpha.research import time_vol
+    tv = time_vol.time_vol_experiment(bars, news.load_events(), cost, n_boot=a.n_boot, seed=a.seed, log_path=log_path)
+    (a.out / "time_vol.md").write_text(time_vol.render_markdown(tv))
+    print(a.out / "time_vol.md")
     return 0
 
 
