@@ -18,7 +18,20 @@ Label definition (one row per candidate; candidate columns pass through untouche
   to one bar). The exit is decided at that bar's close and FILLS at the next available bar's executable
   open (long on bid, short on ask, slippage "market"), as the P2.2 engine fills a market close, so
   weekend gaps agree. t1 = the fill bar's ts_close. With no next visible bar (data end / sealed) the row
-  is censored; a close is never used as a fill.
+  is censored; a close is never used as a fill, with ONE exception, the weekend exit below.
+- Weekend exit (`weekend_exit=True`, default; d-0c31(c)): a trade still open at the FX week close (Friday
+  17:00 America/New_York, DST via the tz database; the first such instant after the entry bar's open) is
+  closed on the LAST visible entry-TF bar with ts_close <= that instant. It fills at that bar's executable
+  CLOSE (long: bid close, short: ask close) with "market" slippage and commission, like any realized exit:
+  exit_reason "weekend", label 0, censored False, ret_R / ret_pips realized, t1 = that bar's ts_close,
+  bars_held counts that bar (its full range is exposed, so it counts for mfe/mae). Barriers are checked on
+  every bar up to and including that bar first (a hit on it wins). The week close is the calendar one, not
+  a data gap: a mid-week gap is not a weekend (the bar before the gap is only used if it is the last bar
+  at/before the week close). The vertical barrier applies first if its decision bar (`iv`) precedes the
+  weekend bar (its fill would then still be before the close); if the time decision bar is the weekend bar
+  or later, its fill would be after the weekend, so the weekend exit wins. If no visible bar proves the week
+  close was reached (data ends before it, or sealed), the normal censoring applies. `weekend_exit=False`
+  gives the old behaviour exactly.
 - Ties: if SL and TP are both touched inside one entry-TF bar, scan the S5 candles of that bar in
   time order. First candle touching decides (`tie_rule` "s5"); both inside one S5 candle ->
   stop first ("s5_same_candle_stop_first"); no S5 for that bar -> stop first ("no_s5_stop_first").
@@ -58,8 +71,9 @@ import numpy as np
 import polars as pl
 
 from tcn_alpha.data import splits
+from tcn_alpha.smc.sessions import NY
 
-EXIT_REASONS = ("tp", "sl", "time", "censored_data_end", "censored_sealed")
+EXIT_REASONS = ("tp", "sl", "time", "weekend", "censored_data_end", "censored_sealed")
 TIE_RULES = ("none", "s5", "s5_same_candle_stop_first", "no_s5_stop_first")
 REQUIRED = ("candidate_id", "known_at", "tf", "direction", "entry_ref", "sl", "tp")
 OUT_SCHEMA = {
@@ -113,6 +127,18 @@ def _dt(us: int) -> dt.datetime:
     return dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(microseconds=int(us))
 
 
+def _week_close_us(open_us: int) -> int:
+    """UTC epoch us of the first Friday 17:00 New York strictly after `open_us` (the FX week close)."""
+    loc = (_dt(open_us).astimezone(NY))
+    day = loc.date() + dt.timedelta(days=(4 - loc.weekday()) % 7)
+    for _ in range(2):
+        wc = dt.datetime(day.year, day.month, day.day, 17, 0, tzinfo=NY).astimezone(dt.timezone.utc)
+        if wc > _dt(open_us):
+            return (wc - _dt(0)) // dt.timedelta(microseconds=1)
+        day += dt.timedelta(days=7)
+    raise AssertionError("unreachable")
+
+
 def _hits(long: bool, o: np.ndarray, h: np.ndarray, l: np.ndarray, sl: float, tp: float):
     """Barrier touches on executable-side arrays: (sl_hit, tp_hit, sl_gap, tp_gap)."""
     if long:
@@ -134,6 +160,7 @@ def label_candidates(
     instrument: str = "EUR_USD",
     token: splits.UnsealToken | None = None,
     split: splits.SplitConfig = splits.SPLIT,
+    weekend_exit: bool = True,
 ) -> pl.DataFrame:
     """Return `candidates` (same order, columns untouched) plus the label columns of OUT_SCHEMA.
 
@@ -163,7 +190,8 @@ def label_candidates(
         src = bars if isinstance(bars, pl.DataFrame) else bars[tf]
         if tf not in tfs:
             tfs[tf] = _prep_bars(src, cut)
-        rows.append(_label_one(cand, tfs[tf], s5_ts, s5_px, horizon, max_wallclock, costs, units, pip))
+        rows.append(_label_one(cand, tfs[tf], s5_ts, s5_px, horizon, max_wallclock, costs, units, pip,
+                               weekend_exit))
     out = pl.DataFrame(rows, schema=OUT_SCHEMA, orient="row") if rows else pl.DataFrame(schema=OUT_SCHEMA)
     res = pl.concat([candidates, out], how="horizontal")
     visible = res.filter(pl.col("t0").is_not_null())
@@ -176,7 +204,7 @@ def _empty(reason: str) -> tuple:
     return (0, None, None, None, None, None, None, None, reason, "none", 0, None, None, True)
 
 
-def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -> tuple:
+def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip, weekend_exit=True) -> tuple:
     d = cand["direction"]
     if d not in (1, -1):
         raise ValueError(f"direction must be +1/-1, got {d!r}")
@@ -204,7 +232,16 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
         t_lim = B.open_us[i0] + int(max_wc / dt.timedelta(microseconds=1))
         iv = min(iv, int(np.searchsorted(B.close_us, t_lim, side="left")))
     censored = iv + 1 > n - 1  # a time exit also needs the NEXT bar's open to fill on
-    last = min(iv, n - 1)
+    # weekend bar: last visible bar closing at/before the Friday 17:00 NY week close, only if that close was
+    # reached in the visible data (a later bar exists, or the bar closes exactly on it) and it precedes the time fill
+    wk = None
+    if weekend_exit:
+        wc = _week_close_us(int(B.open_us[i0]))
+        w = int(np.searchsorted(B.close_us, wc, side="right")) - 1
+        if i0 <= w <= iv and (w + 1 < n or B.close_us[w] == wc):
+            wk = w
+            censored = False
+    last = wk if wk is not None else min(iv, n - 1)
     ox, hx, lx = (B.px[f"{x_side}_{k}"][i0 : last + 1] for k in "ohl")
     sl_hit, tp_hit, sl_gap, tp_gap = _hits(long, ox, hx, lx, sl, tp)
     anyhit = sl_hit | tp_hit
@@ -225,6 +262,9 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
         exit_reason, censored = hit, False
         exit_bar = j
         px_exit = px
+    elif wk is not None:  # still open at the week close: sell/buy back at that bar's executable close
+        exit_bar, exit_reason = wk, "weekend"
+        px_exit = float(B.px[f"{x_side}_c"][wk])
     elif censored:
         exit_bar, px_exit = last, None
         exit_reason = "censored_sealed" if B.n_hidden else "censored_data_end"
@@ -235,7 +275,7 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
         px_exit = float(B.px[f"{x_side}_o"][exit_bar])
     # excursions: a barrier-exit bar contributes only its exit price (intra-bar order unknown)
     # (a time exit's fill bar likewise contributes only its open, i.e. the exit price)
-    full = slice(i0, exit_bar + 1) if censored else slice(i0, exit_bar)
+    full = slice(i0, exit_bar + 1) if censored or exit_reason == "weekend" else slice(i0, exit_bar)
     hi, lo = B.px[f"{x_side}_h"][full], B.px[f"{x_side}_l"][full]
     best = worst = 0.0
     if hi.size:
@@ -249,11 +289,11 @@ def _label_one(cand, B: _Tf, s5_ts, s5_px, horizon, max_wc, costs, units, pip) -
     mfe, mae = max(float(best), 0.0) / risk, max(float(worst), 0.0) / risk
     if censored:
         return (0, None, None, t0, t1, entry_open, E, None, exit_reason, "none", bars_held, mfe, mae, True)
-    kind = {"sl": "stop", "tp": "limit", "time": "market"}[exit_reason]
-    ts_exit = _dt(B.open_us[exit_bar])
+    kind = {"sl": "stop", "tp": "limit", "time": "market", "weekend": "market"}[exit_reason]
+    ts_exit = _dt(B.close_us[exit_bar] if exit_reason == "weekend" else B.open_us[exit_bar])
     px_net = px_exit - d * costs.slippage(ts_exit, -d, kind)
     pnl = (px_net - E) * d - 2.0 * costs.commission(units) / units
-    label = {"tp": 1, "sl": -1, "time": 0}[exit_reason]
+    label = {"tp": 1, "sl": -1, "time": 0, "weekend": 0}[exit_reason]
     return (label, pnl / risk, pnl / pip, t0, t1, entry_open, E, px_net, exit_reason, tie, bars_held, mfe, mae, False)
 
 

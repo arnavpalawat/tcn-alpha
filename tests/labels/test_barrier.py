@@ -285,7 +285,8 @@ def test_time_exit_fills_at_next_open_across_a_gap():
     known = FRI + M5
     for direction, sl, tp, px_open in ((1, 1.0990, 1.1020, 1.1008 - 0.0001), (-1, 1.1010, 1.0980, 1.1008 + 0.0001)):
         c = StrictCosts()
-        r = one(run(cand(direction=direction, sl=sl, tp=tp, extra={"known_at": known}), bars, horizon=2, costs=c))
+        r = one(run(cand(direction=direction, sl=sl, tp=tp, extra={"known_at": known}), bars, horizon=2, costs=c,
+                    weekend_exit=False))
         assert (r["exit_reason"], r["censored"], r["bars_held"]) == ("time", False, 2)
         # long sells on the bid open, short buys on the ask open, plus market slippage (adverse)
         assert r["exit_price"] == pytest.approx(px_open - direction * 0.0001)
@@ -326,7 +327,7 @@ def test_matches_p22_engine_time_exit_across_weekend_gap():
     for direction, sl, tp in ((1, 1.0990, 1.1020), (-1, 1.1010, 1.0980)):
         c1, c2 = StrictCosts(), StrictCosts()
         lab = one(run(cand(direction=direction, sl=sl, tp=tp, extra={"known_at": FRI + M5}), bars,
-                      horizon=horizon, costs=c1))
+                      horizon=horizon, costs=c1, weekend_exit=False))
         res = run_backtest(bars, Hold(Order(side=direction, units=100_000, sl=sl, tp=tp), horizon),
                            cost_model=c2, close_at_end=False, purpose="development")
         tr = res.trades.row(0, named=True)
@@ -334,3 +335,102 @@ def test_matches_p22_engine_time_exit_across_weekend_gap():
         assert lab["exit_price"] == pytest.approx(tr["exit_price"], abs=1e-9)
         assert lab["entry_price"] == pytest.approx(tr["entry_price"], abs=1e-9)
         assert lab["ret_R"] == pytest.approx(tr["r_multiple"], abs=1e-9)
+
+
+# ---- weekend exit (d-0c31(c)): closed at the last bar closing <= Friday 17:00 New York -------------------
+def _wk(week_close_utc, mids, n_before, gap=dt.timedelta(days=2)):
+    """Bars of 5m ending so that bar n_before-1 closes exactly at `week_close_utc`; later bars after `gap`."""
+    start = week_close_utc - n_before * M5
+    bars = make_bars(mids, 0.0002, start=start)
+    return bars.with_columns(
+        pl.when(pl.col("ts_open") >= week_close_utc).then(pl.col("ts_open") + gap).otherwise(pl.col("ts_open")).alias("ts_open"),
+        pl.when(pl.col("ts_close") > week_close_utc).then(pl.col("ts_close") + gap).otherwise(pl.col("ts_close")).alias("ts_close"),
+    ), start
+
+
+LAST = (1.1002, 1.1004, 1.1000, 1.1004)  # final pre-close bar
+
+
+def _wk_run(wc, direction, sl, tp, mids=None, n_before=4, **kw):
+    mids = mids or [FLAT] * (n_before - 1) + [LAST, FLAT]
+    bars, start = _wk(wc, mids, n_before)
+    c = StrictCosts()
+    r = one(run(cand(direction=direction, sl=sl, tp=tp, extra={"known_at": start + M5}), bars, horizon=50, costs=c, **kw))
+    return r, bars, c
+
+
+# Fri 2020-01-10 17:00 NY = 22:00 UTC (winter); Fri 2020-07-10 17:00 NY = 21:00 UTC (summer)
+@pytest.mark.parametrize("wc", [
+    dt.datetime(2020, 1, 10, 22, 0, tzinfo=UTC), dt.datetime(2020, 7, 10, 21, 0, tzinfo=UTC),
+    dt.datetime(2020, 3, 13, 21, 0, tzinfo=UTC),   # US already on DST, EU not yet (mismatch week)
+    dt.datetime(2020, 10, 30, 21, 0, tzinfo=UTC),  # EU back on standard, US still DST
+    dt.datetime(2020, 11, 6, 22, 0, tzinfo=UTC),   # both standard
+])
+def test_weekend_exit_at_friday_ny_close_long_and_short(wc):
+    for d, sl, tp, bid_ask in ((1, 1.0990, 1.1020, -1), (-1, 1.1010, 1.0980, 1)):
+        r, bars, c = _wk_run(wc, d, sl, tp)
+        assert (r["exit_reason"], r["label"], r["censored"]) == ("weekend", 0, False)
+        assert r["t1"] == wc and r["bars_held"] == 3  # entry bar + 2 more (bars 1..3)
+        # executable close: long sells bid close (mid - half spread), short buys ask close; + market slip adverse
+        assert r["exit_price"] == pytest.approx(1.1004 + bid_ask * 0.0001 - d * 0.0001)
+        assert c.calls == [(d, "market"), (-d, "market")]
+        risk = (r["entry_price"] - sl) * d
+        pnl = (r["exit_price"] - r["entry_price"]) * d - 2 * 1.0 / 100_000
+        assert r["ret_R"] == pytest.approx(pnl / risk) and r["ret_pips"] == pytest.approx(pnl / 1e-4)
+        assert r["mfe_R"] >= 0 and r["mae_R"] >= 0
+
+
+def test_weekend_sl_on_final_bar_wins():
+    wc = dt.datetime(2020, 1, 10, 22, 0, tzinfo=UTC)
+    mids = [FLAT, FLAT, FLAT, (1.1002, 1.1004, 1.0985, 1.1000), FLAT]  # final bar's low pierces SL 1.0990
+    r, _, _ = _wk_run(wc, 1, 1.0990, 1.1020, mids=mids)
+    assert (r["exit_reason"], r["label"]) == ("sl", -1) and r["t1"] == wc
+
+
+def test_weekend_wins_over_later_time_barrier_and_time_wins_when_first():
+    wc = dt.datetime(2020, 1, 10, 22, 0, tzinfo=UTC)
+    # horizon 2 bars from entry (bar1, bar2): decided at bar2's close, filled at bar3 open (before the close)
+    bars, start = _wk(wc, [FLAT] * 5 + [LAST, FLAT], 6)
+    t = one(run(cand(extra={"known_at": start + M5}), bars, horizon=2))
+    assert t["exit_reason"] == "time" and t["t1"] == start + 4 * M5
+    # horizon decision bar == the weekend bar: its fill would be after the weekend -> weekend wins
+    w = one(run(cand(extra={"known_at": start + M5}), bars, horizon=5))
+    assert w["exit_reason"] == "weekend" and w["t1"] == wc
+
+
+def test_sunday_entry_closed_monday_unaffected():
+    sun = dt.datetime(2020, 1, 12, 22, 0, tzinfo=UTC)  # Sunday 17:00 NY open
+    bars = make_bars([FLAT, FLAT, FLAT, FLAT, FLAT, FLAT], 0.0, start=sun)
+    r = one(run(cand(extra={"known_at": sun + M5}), bars, horizon=2))
+    assert r["exit_reason"] == "time"
+    assert r.items() == one(run(cand(extra={"known_at": sun + M5}), bars, horizon=2, weekend_exit=False)).items()
+
+
+def test_mid_week_gap_is_not_a_weekend():
+    wed = dt.datetime(2020, 1, 8, 12, 0, tzinfo=UTC)
+    bars = make_bars([FLAT] * 6, 0.0, start=wed).with_columns(
+        pl.when(pl.col("ts_open") >= wed + 3 * M5).then(pl.col("ts_open") + dt.timedelta(hours=20)).otherwise(pl.col("ts_open")).alias("ts_open"),
+        pl.when(pl.col("ts_close") >= wed + 4 * M5).then(pl.col("ts_close") + dt.timedelta(hours=20)).otherwise(pl.col("ts_close")).alias("ts_close"))
+    r = one(run(cand(extra={"known_at": wed + M5}), bars, horizon=4))
+    assert r["exit_reason"] == "time"
+
+
+def test_weekend_off_reproduces_old_behaviour_and_censors_without_data_past_close():
+    wc = dt.datetime(2020, 1, 10, 22, 0, tzinfo=UTC)
+    bars, start = _wk(wc, [FLAT] * 3 + [LAST, FLAT], 4)
+    c = cand(extra={"known_at": start + M5})
+    off = one(run(c, bars, horizon=3, weekend_exit=False))
+    assert off["exit_reason"] == "time" and off["t1"] == wc + dt.timedelta(days=2, minutes=5)
+    # data ends before the week close: nothing proves the weekend; normal censoring
+    short = make_bars([FLAT] * 3, 0.0, start=wc - 4 * M5)
+    cs = one(run(cand(extra={"known_at": wc - 3 * M5}), short, horizon=50))
+    assert (cs["exit_reason"], cs["censored"]) == ("censored_data_end", True)
+
+
+def test_weekend_exit_causality_entry_unchanged():
+    wc = dt.datetime(2020, 1, 10, 22, 0, tzinfo=UTC)
+    bars, start = _wk(wc, [FLAT] * 3 + [LAST, FLAT], 4)
+    a = one(run(cand(extra={"known_at": start + M5}), bars, horizon=50))
+    b = one(run(cand(extra={"known_at": start + M5}), bars.head(4), horizon=50))  # truncated at the close bar
+    assert a["entry_price"] == b["entry_price"] and a["t0"] == b["t0"] and a["entry_ts"] == b["entry_ts"]
+    assert (a["exit_reason"], b["exit_reason"]) == ("weekend", "weekend")
